@@ -1,5 +1,7 @@
 # LARP Launcher
 
+Current release: **2.2.0**
+
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
 ## Features
@@ -10,6 +12,7 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - Linux Proton discovery and setup support.
 - Built-in guides for NVIDIA Streamline, MFG Unlocker, and OptiScaler/OptiFiner.
 - User-provided MFG DLL installation into the selected Windows build.
+- Cross-platform save manager with ZIP import/export and numeric save-name preservation.
 - Release notes, logs, version management, update-over-copy installs, and checksum validation.
 - Blue UI theme with persistent settings, JSON import/export, and configurable log level.
 - Optional Windows-only LarpCity Neo mode for the experimental C++ builds, with a separate
@@ -38,6 +41,17 @@ its own `LarpNeo` folder; it does not replace a regular `Larp` install.
 Use **Settings → Export settings** to write `config-export.json` in the launcher data folder,
 or **Import settings…** to restore a JSON settings file. The export contains launcher paths,
 the active release channel, and log preferences, but never includes game files or third-party DLLs.
+
+## Save manager
+
+Settings includes **Export saves**, **Import saves…**, and **Open save folder** for the selected
+installed version. Save archives are ZIP files stored in the launcher data folder. The game save
+directory is `<Larp directory>/data/7952987A/saves` on Windows. On Linux it uses
+`LARP_HOME/data/7952987A/saves` from `~/.config/larp/linux.env`; when that configuration is
+disabled or missing, it defaults to `~/.local/share/larp/data/7952987A/saves/`. Importing
+overwrites files with matching names.
+
+Save files such as `0009000000000001` are copied without renaming.
 
 ## Build
 
