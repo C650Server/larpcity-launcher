@@ -831,10 +831,17 @@ impl App {
         let Some(game) = resolve_game(&self.cfg.game_path) else {
             return;
         };
-        let script = inst
-            .root_dir
-            .join(runtime_dir_name())
-            .join(run_script_name());
+        let script = if cfg!(windows) {
+            inst.root_dir.join(if self.cfg.console == "series-s" {
+                "series-s.cmd"
+            } else {
+                "series-x.cmd"
+            })
+        } else {
+            inst.root_dir
+                .join(runtime_dir_name())
+                .join(run_script_name())
+        };
         let mut cmd = if cfg!(windows) {
             vec![
                 "cmd.exe".to_string(),
@@ -849,7 +856,7 @@ impl App {
                 game.to_string_lossy().into_owned(),
             ]
         };
-        if self.cfg.console == "series-s" {
+        if self.cfg.console == "series-s" && !cfg!(windows) {
             cmd.push("--console".into());
             cmd.push("series-s".into());
         }
@@ -857,7 +864,11 @@ impl App {
             Kind::Play,
             &inst.meta.tag,
             cmd,
-            inst.root_dir.join(runtime_dir_name()),
+            if cfg!(windows) {
+                inst.root_dir.clone()
+            } else {
+                inst.root_dir.join(runtime_dir_name())
+            },
             env,
         ) {
             self.play_status = format!("Running {}", inst.meta.tag);
