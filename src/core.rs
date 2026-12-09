@@ -259,7 +259,25 @@ pub fn save_config(cfg: &Config) -> io::Result<()> {
 }
 
 pub fn saves_dir_for(root: &Path) -> PathBuf {
-    root.join("data").join("7952987A").join("saves")
+    #[cfg(windows)]
+    {
+        return root.join("data").join("7952987A").join("saves");
+    }
+    #[cfg(not(windows))]
+    {
+        let mut larp_home = data_home().join("larp");
+        let env_file = config_home().join("larp").join("linux.env");
+        if let Ok(text) = fs::read_to_string(env_file) {
+            let (vars, _) = parse_env(&text);
+            if let Some((_, value)) = vars.iter().find(|(key, value)| {
+                (key == "LARP_HOME" || key == "LARP_LINUX_DATA") && Path::new(value).is_absolute()
+            }) {
+                larp_home = PathBuf::from(value);
+            }
+        }
+        let _ = root;
+        larp_home.join("data").join("7952987A").join("saves")
+    }
 }
 
 pub fn export_saves(source: &Path, archive_path: &Path) -> io::Result<usize> {

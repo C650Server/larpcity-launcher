@@ -43,8 +43,10 @@ the active release channel, and log preferences, but never includes game files o
 
 Settings includes **Export saves**, **Import saves…**, and **Open save folder** for the selected
 installed version. Save archives are ZIP files stored in the launcher data folder. The game save
-directory is `<Larp directory>/data/7952987A/saves` on Windows and Linux; importing overwrites
-files with matching names.
+directory is `<Larp directory>/data/7952987A/saves` on Windows. On Linux it uses
+`LARP_HOME/data/7952987A/saves` from `~/.config/larp/linux.env`; when that configuration is
+disabled or missing, it defaults to `~/.local/share/larp/data/7952987A/saves/`. Importing
+overwrites files with matching names.
 
 ## Build
 
