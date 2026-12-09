@@ -258,6 +258,100 @@ pub fn save_config(cfg: &Config) -> io::Result<()> {
     write_json(&config_file(), cfg)
 }
 
+pub fn saves_dir_for(root: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        return root.join("data").join("7952987A").join("saves");
+    }
+    #[cfg(not(windows))]
+    {
+        let mut larp_home = data_home().join("larp");
+        let env_file = config_home().join("larp").join("linux.env");
+        if let Ok(text) = fs::read_to_string(env_file) {
+            let (vars, _) = parse_env(&text);
+            if let Some((_, value)) = vars.iter().find(|(key, value)| {
+                (key == "LARP_HOME" || key == "LARP_LINUX_DATA") && Path::new(value).is_absolute()
+            }) {
+                larp_home = PathBuf::from(value);
+            }
+        }
+        let _ = root;
+        larp_home.join("data").join("7952987A").join("saves")
+    }
+}
+
+pub fn export_saves(source: &Path, archive_path: &Path) -> io::Result<usize> {
+    if !source.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Save folder does not exist: {}", source.display()),
+        ));
+    }
+    if let Some(parent) = archive_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = File::create(archive_path)?;
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    fn add_dir(
+        base: &Path,
+        dir: &Path,
+        zip: &mut zip::ZipWriter<File>,
+        options: zip::write::SimpleFileOptions,
+        count: &mut usize,
+    ) -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(base)
+                .map_err(io::Error::other)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.is_dir() {
+                add_dir(base, &path, zip, options, count)?;
+            } else if path.is_file() {
+                zip.start_file(rel, options).map_err(io::Error::other)?;
+                let mut input = File::open(path)?;
+                io::copy(&mut input, zip)?;
+                *count += 1;
+            }
+        }
+        Ok(())
+    }
+    let mut count = 0;
+    add_dir(source, source, &mut zip, options, &mut count)?;
+    zip.finish().map_err(io::Error::other)?;
+    Ok(count)
+}
+
+pub fn import_saves(archive_path: &Path, destination: &Path) -> Result<usize, String> {
+    let file = File::open(archive_path).map_err(|e| format!("Could not open save archive: {e}"))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("Invalid save archive: {e}"))?;
+    let mut count = 0;
+    for i in 0..zip.len() {
+        let mut entry = zip
+            .by_index(i)
+            .map_err(|e| format!("Could not read save archive: {e}"))?;
+        let Some(rel) = entry.enclosed_name().map(PathBuf::from) else {
+            return Err("The save archive contains an unsafe path.".into());
+        };
+        if entry.is_dir() {
+            fs::create_dir_all(destination.join(rel)).map_err(|e| e.to_string())?;
+            continue;
+        }
+        let target = destination.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut output = File::create(target).map_err(|e| e.to_string())?;
+        io::copy(&mut entry, &mut output).map_err(|e| e.to_string())?;
+        count += 1;
+    }
+    Ok(count)
+}
+
 // ------------------------------------------------------------------ formatting
 
 pub fn fmt_size(n: u64) -> String {
