@@ -75,7 +75,7 @@ pub fn detect_gpu() -> GpuInfo {
             "nvidia"
         } else if lower.contains("amd") || lower.contains("radeon") {
             "amd"
-        } else if lower.contains("intel") {
+        } else if lower.contains("intel") || lower.contains("arc") {
             "intel"
         } else {
             "generic"
@@ -107,7 +107,7 @@ pub fn detect_gpu() -> GpuInfo {
             "nvidia"
         } else if lower.contains("amd") || lower.contains("radeon") {
             "amd"
-        } else if lower.contains("intel") {
+        } else if lower.contains("intel") || lower.contains("arc") {
             "intel"
         } else {
             "generic"
@@ -149,6 +149,9 @@ pub fn config_file() -> PathBuf {
 }
 pub fn versions_dir() -> PathBuf {
     data_home().join("larp-launcher").join("versions")
+}
+pub fn versions_dir_for(neo: bool) -> PathBuf {
+    versions_dir().join(if neo { "neo" } else { "regular" })
 }
 pub fn cache_dir() -> PathBuf {
     xdg("XDG_CACHE_HOME", &[".cache"]).join("larp-launcher")
@@ -199,6 +202,10 @@ pub struct Config {
     pub minimize_on_play: bool,
     pub mfg_enabled: bool,
     pub mfg_dll_path: String,
+    pub neo_enabled: bool,
+    pub neo_repo: String,
+    pub log_level: String,
+    pub log_to_file: bool,
 }
 
 impl Default for Config {
@@ -214,6 +221,10 @@ impl Default for Config {
             minimize_on_play: false,
             mfg_enabled: false,
             mfg_dll_path: String::new(),
+            neo_enabled: false,
+            neo_repo: "larpcity/larpcity-neo".into(),
+            log_level: "info".into(),
+            log_to_file: true,
         }
     }
 }
@@ -229,8 +240,16 @@ pub fn load_config() -> Config {
     if cfg.repo.trim().is_empty() {
         cfg.repo = DEFAULT_REPO.into();
     }
+    if cfg.neo_repo.trim().is_empty() {
+        cfg.neo_repo = "larpcity/larpcity-neo".into();
+    }
+    if !matches!(cfg.log_level.as_str(), "quiet" | "info" | "debug") {
+        cfg.log_level = "info".into();
+    }
     if cfg!(windows) {
         cfg.proton_path.clear();
+    } else {
+        cfg.neo_enabled = false;
     }
     cfg
 }
@@ -314,6 +333,7 @@ pub struct Release {
     pub full: Asset,
     /// The small "update over an existing folder" zip, when the release has one.
     pub update: Option<Asset>,
+    pub neo: bool,
 }
 
 fn parse_asset(a: &serde_json::Value) -> Asset {
@@ -326,7 +346,7 @@ fn parse_asset(a: &serde_json::Value) -> Asset {
     }
 }
 
-fn parse_release(r: &serde_json::Value) -> Option<Release> {
+fn parse_release(r: &serde_json::Value, neo: bool) -> Option<Release> {
     if r["draft"].as_bool().unwrap_or(false) {
         return None;
     }
@@ -334,9 +354,12 @@ fn parse_release(r: &serde_json::Value) -> Option<Release> {
     let mut full = None;
     let mut update = None;
     let gpu = detect_gpu().vendor;
-    for a in r["assets"].as_array().map(|v| v.as_slice()).unwrap_or(&[]) {
+    let assets = r["assets"].as_array().map(|v| v.as_slice()).unwrap_or(&[]);
+    for a in assets {
         let name = a["name"].as_str().unwrap_or("").to_ascii_lowercase();
-        let platform_match = if cfg!(windows) {
+        let platform_match = if neo {
+            cfg!(windows) && name.contains("windows")
+        } else if cfg!(windows) {
             name.contains("windows") || name.contains("win32") || name.contains("-win")
         } else {
             name.contains("linux")
@@ -344,11 +367,22 @@ fn parse_release(r: &serde_json::Value) -> Option<Release> {
         if !platform_match {
             continue;
         }
-        let generic = !name.contains("nvidia")
-            && !name.contains("amd")
-            && !name.contains("radeon")
-            && !name.contains("intel");
-        let gpu_match = generic || name.contains(&gpu) || (gpu == "amd" && name.contains("radeon"));
+        let asset_gpu = if name.contains("nvidia") {
+            Some("nvidia")
+        } else if name.contains("amd") || name.contains("radeon") {
+            Some("amd")
+        } else if name.contains("intel") || name.contains("arc") {
+            Some("intel")
+        } else {
+            None
+        };
+        let gpu_match = if cfg!(windows) {
+            // The regular unlabelled Windows package is the NVIDIA build.
+            // AMD and Intel Arc must have an explicit vendor-labelled asset.
+            asset_gpu == Some(gpu.as_str()) || (asset_gpu.is_none() && gpu == "nvidia")
+        } else {
+            asset_gpu.is_none() || asset_gpu == Some(gpu.as_str())
+        };
         if !gpu_match {
             continue;
         }
@@ -356,7 +390,7 @@ fn parse_release(r: &serde_json::Value) -> Option<Release> {
         if asset.url.is_empty() {
             continue;
         }
-        if name.ends_with("-full.zip") && full.is_none() {
+        if (name.ends_with("-full.zip") || (neo && name.ends_with(".zip"))) && full.is_none() {
             full = Some(asset);
         } else if name.ends_with("-update.zip") && update.is_none() {
             update = Some(asset);
@@ -380,6 +414,7 @@ fn parse_release(r: &serde_json::Value) -> Option<Release> {
             .to_string(),
         body: r["body"].as_str().unwrap_or("").to_string(),
         url: r["html_url"].as_str().unwrap_or("").to_string(),
+        neo,
     })
 }
 
@@ -452,7 +487,8 @@ pub fn fetch_releases(repo: &str) -> Result<Vec<Release>, String> {
             break;
         }
     }
-    let mut rels: Vec<Release> = raw.iter().filter_map(parse_release).collect();
+    let neo = repo == "larpcity/larpcity-neo";
+    let mut rels: Vec<Release> = raw.iter().filter_map(|r| parse_release(r, neo)).collect();
     rels.sort_by(|a, b| b.published.cmp(&a.published));
     Ok(rels)
 }
@@ -462,6 +498,10 @@ pub struct ReleaseCache {
     pub repo: String,
     pub fetched: u64,
     pub releases: Vec<Release>,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub gpu: String,
 }
 
 // ------------------------------------------------------------------ installed versions
@@ -490,40 +530,52 @@ pub struct Installed {
     pub root_dir: PathBuf,
 }
 
-pub fn installed_versions() -> Vec<Installed> {
+pub fn installed_versions_for(neo: bool) -> Vec<Installed> {
     let mut found = Vec::new();
-    let Ok(rd) = fs::read_dir(versions_dir()) else {
-        return found;
-    };
-    for e in rd.flatten() {
-        let dir = e.path();
-        let fname = e.file_name().to_string_lossy().into_owned();
-        if fname.starts_with('.') || !dir.is_dir() {
-            continue;
+    let mut dirs = vec![versions_dir_for(neo)];
+    if !neo {
+        // Versions installed by launcher 2.0.0 and earlier lived directly here.
+        dirs.push(versions_dir());
+    }
+    for base in dirs {
+        let Ok(rd) = fs::read_dir(base) else { continue };
+        for e in rd.flatten() {
+            let dir = e.path();
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if fname.starts_with('.')
+                || (!neo && (fname == "regular" || fname == "neo"))
+                || !dir.is_dir()
+            {
+                continue;
+            }
+            let mut meta: VersionMeta = fs::read_to_string(dir.join("version.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            if meta.root.is_empty() {
+                meta.root = if neo { "LarpNeo" } else { "Larp" }.into();
+            }
+            let root_dir = dir.join(&meta.root);
+            let valid = if neo {
+                cfg!(windows) && root_dir.join("bin").join("larp.exe").is_file()
+            } else {
+                root_dir
+                    .join(runtime_dir_name())
+                    .join(run_script_name())
+                    .is_file()
+            };
+            if !valid {
+                continue;
+            }
+            if meta.tag.is_empty() {
+                meta.tag = fname;
+            }
+            found.push(Installed {
+                meta,
+                dir,
+                root_dir,
+            });
         }
-        let mut meta: VersionMeta = fs::read_to_string(dir.join("version.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        if meta.root.is_empty() {
-            meta.root = "Larp".into();
-        }
-        let root_dir = dir.join(&meta.root);
-        if !root_dir
-            .join(runtime_dir_name())
-            .join(run_script_name())
-            .is_file()
-        {
-            continue;
-        }
-        if meta.tag.is_empty() {
-            meta.tag = fname;
-        }
-        found.push(Installed {
-            meta,
-            dir,
-            root_dir,
-        });
     }
     found.sort_by(|a, b| {
         b.meta
@@ -534,16 +586,23 @@ pub fn installed_versions() -> Vec<Installed> {
     found
 }
 
+#[cfg(test)]
+pub fn installed_versions() -> Vec<Installed> {
+    installed_versions_for(false)
+}
+
 pub fn cleanup_partials() {
-    let Ok(rd) = fs::read_dir(versions_dir()) else {
-        return;
-    };
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".zip.part") && name.starts_with('.') {
-            let _ = fs::remove_file(e.path());
-        } else if name.ends_with(".staging") && name.starts_with('.') {
-            let _ = fs::remove_dir_all(e.path());
+    for variant in [false, true] {
+        let Ok(rd) = fs::read_dir(versions_dir_for(variant)) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".zip.part") && name.starts_with('.') {
+                let _ = fs::remove_file(e.path());
+            } else if name.ends_with(".staging") && name.starts_with('.') {
+                let _ = fs::remove_dir_all(e.path());
+            }
         }
     }
 }
@@ -697,6 +756,7 @@ fn download(
 fn extract_overlay(
     zip_path: &Path,
     dest_root: &Path,
+    neo: bool,
     overlaying: bool,
     progress: Progress,
     cancel: &AtomicBool,
@@ -707,7 +767,11 @@ fn extract_overlay(
     for i in 0..zip.len() {
         let f = zip.by_index_raw(i).map_err(|e| e.to_string())?;
         if let Some(p) = f.enclosed_name() {
-            let marker = format!("{}/{}", runtime_dir_name(), run_script_name());
+            let marker = if neo {
+                "bin/larp.exe".to_string()
+            } else {
+                format!("{}/{}", runtime_dir_name(), run_script_name())
+            };
             if p.to_string_lossy().replace('\\', "/").ends_with(&marker) {
                 prefix = p.parent().and_then(|x| x.parent()).map(|x| x.to_path_buf());
                 break;
@@ -852,7 +916,7 @@ pub fn install(
     progress: Progress,
     cancel: &AtomicBool,
 ) -> Result<(), InstallError> {
-    let vdir = versions_dir();
+    let vdir = versions_dir_for(rel.neo);
     fs::create_dir_all(&vdir)?;
     let name = safe_dir_name(&rel.tag);
     let final_dir = vdir.join(&name);
@@ -880,7 +944,8 @@ pub fn install(
                 .into());
             }
         }
-        let root = staging.join("Larp");
+        let root_name = if rel.neo { "LarpNeo" } else { "Larp" };
+        let root = staging.join(root_name);
         match base {
             Some(b) => {
                 let mut done = 0;
@@ -889,16 +954,19 @@ pub fn install(
             None => fs::create_dir_all(&root)?,
         }
         download(pkg, &part, progress, cancel)?;
-        let written = extract_overlay(&part, &root, base.is_some(), progress, cancel)?;
+        let written = extract_overlay(&part, &root, rel.neo, base.is_some(), progress, cancel)?;
         if base.is_some() {
             progress("Removing outdated files", 0, 0);
             prune_stale(&root, &written)?;
         }
-        if !root
-            .join(runtime_dir_name())
-            .join(run_script_name())
-            .is_file()
-        {
+        let valid = if rel.neo {
+            cfg!(windows) && root.join("bin").join("larp.exe").is_file()
+        } else {
+            root.join(runtime_dir_name())
+                .join(run_script_name())
+                .is_file()
+        };
+        if !valid {
             return Err(
                 format!("This release has no {} launcher script.", platform_label()).into(),
             );
@@ -910,7 +978,7 @@ pub fn install(
             published: rel.published.clone(),
             body: rel.body.clone(),
             url: rel.url.clone(),
-            root: "Larp".into(),
+            root: root_name.into(),
             copied_from: base.map(|b| b.meta.tag.clone()).unwrap_or_default(),
             package: pkg.name.clone(),
         };
@@ -1405,7 +1473,7 @@ mod tests {
                 serde_json::from_str::<Vec<serde_json::Value>>(&fs::read_to_string(f).unwrap())
                     .unwrap()
                     .iter()
-                    .filter_map(parse_release)
+                    .filter_map(|r| parse_release(r, false))
                     .collect()
             }
             Err(_) => fetch_releases(DEFAULT_REPO).unwrap(),

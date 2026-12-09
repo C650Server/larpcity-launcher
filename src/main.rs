@@ -5,7 +5,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Sense, Stroke,
     TextStyle, UiBuilder, Vec2,
 };
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -23,6 +23,7 @@ const BORDER: Color32 = Color32::from_rgb(0x4a, 0x4d, 0x52);
 const TEXT: Color32 = Color32::from_rgb(0xec, 0xeb, 0xe8);
 const MUTED: Color32 = Color32::from_rgb(0xa2, 0xa6, 0xac);
 const GREEN: Color32 = Color32::from_rgb(0x3c, 0x85, 0x27);
+const BLUE: Color32 = Color32::from_rgb(0x2d, 0x7d, 0xd2);
 const RED: Color32 = Color32::from_rgb(0xb3, 0x41, 0x2f);
 const SEL: Color32 = Color32::from_rgb(0x3f, 0x4d, 0x3b);
 const OK: Color32 = Color32::from_rgb(0x7f, 0xc1, 0x6a);
@@ -49,6 +50,7 @@ enum PickTarget {
     GameFile,
     Proton,
     MfgFile,
+    ConfigImport,
 }
 
 enum Msg {
@@ -91,6 +93,8 @@ enum Act {
     OpenVersionsDir,
     OpenUrl(String),
     InstallMfg,
+    ExportConfig,
+    SetNeo(bool),
 }
 
 struct InstallJob {
@@ -164,7 +168,7 @@ fn take_utf8(pending: &mut Vec<u8>, last: bool) -> String {
     }
 }
 
-fn setup_style(ctx: &egui::Context) {
+fn setup_style(ctx: &egui::Context, neo: bool) {
     let mut style = (*ctx.style()).clone();
     style.text_styles = [
         (
@@ -195,15 +199,26 @@ fn setup_style(ctx: &egui::Context) {
     v.extreme_bg_color = PANEL;
     v.faint_bg_color = PANEL;
     v.window_stroke = Stroke::new(1.0_f32, BORDER);
-    v.selection.bg_fill = SEL;
-    v.selection.stroke = Stroke::new(1.0_f32, OK);
+    let accent = if neo { BLUE } else { GREEN };
+    let selection = if neo {
+        Color32::from_rgb(0x1e, 0x4f, 0x78)
+    } else {
+        SEL
+    };
+    let status = if neo {
+        Color32::from_rgb(0x6f, 0xb7, 0xff)
+    } else {
+        OK
+    };
+    v.selection.bg_fill = selection;
+    v.selection.stroke = Stroke::new(1.0_f32, status);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     let r = CornerRadius::same(4);
     for (w, fill, text) in [
         (&mut v.widgets.inactive, PANEL2, TEXT),
         (&mut v.widgets.hovered, BORDER, Color32::WHITE),
-        (&mut v.widgets.active, SEL, Color32::WHITE),
+        (&mut v.widgets.active, selection, Color32::WHITE),
         (&mut v.widgets.open, PANEL2, TEXT),
     ] {
         w.bg_fill = fill;
@@ -212,7 +227,7 @@ fn setup_style(ctx: &egui::Context) {
         w.fg_stroke = Stroke::new(1.0_f32, text);
     }
     v.widgets.inactive.bg_stroke = Stroke::NONE;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, MUTED);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
     ctx.set_style(style);
 }
 
@@ -264,9 +279,9 @@ fn page_frame(bottom: i8) -> egui::Frame {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        setup_style(&cc.egui_ctx);
         let (tx, rx) = mpsc::channel();
         let cfg = load_config();
+        setup_style(&cc.egui_ctx, cfg.neo_enabled);
         cleanup_partials();
         let mut app = App {
             ctx: cc.egui_ctx.clone(),
@@ -300,7 +315,10 @@ impl App {
         };
         if let Ok(text) = std::fs::read_to_string(releases_cache()) {
             if let Ok(c) = serde_json::from_str::<ReleaseCache>(&text) {
-                if c.repo == app.cfg.repo {
+                if c.repo == app.active_repo()
+                    && c.platform == platform_label()
+                    && (c.gpu.is_empty() || c.gpu == app.gpu.vendor)
+                {
                     app.releases = c.releases;
                     app.rel_status = ("Saved list. Checking for new releases…".into(), false);
                 }
@@ -323,8 +341,46 @@ impl App {
         }
     }
 
+    fn active_repo(&self) -> String {
+        if self.cfg.neo_enabled {
+            self.cfg.neo_repo.trim().to_string()
+        } else {
+            self.cfg.repo.trim().to_string()
+        }
+    }
+
+    fn is_neo(&self) -> bool {
+        self.cfg.neo_enabled
+    }
+
+    fn accent(&self) -> Color32 {
+        if self.is_neo() {
+            BLUE
+        } else {
+            GREEN
+        }
+    }
+
+    fn switch_channel(&mut self, neo: bool) {
+        if !cfg!(windows) && neo {
+            self.alert(
+                "Neo is Windows-only",
+                "LarpCity Neo packages are available for Windows only.",
+            );
+            return;
+        }
+        self.cfg.neo_enabled = neo;
+        setup_style(&self.ctx, neo);
+        self.releases.clear();
+        self.install_pick.clear();
+        self.base_pick = None;
+        self.refresh_installed();
+        self.rescan_protons();
+        self.refresh_releases();
+    }
+
     fn refresh_installed(&mut self) {
-        self.installed = installed_versions();
+        self.installed = installed_versions_for(self.is_neo());
         if !self
             .installed
             .iter()
@@ -357,7 +413,7 @@ impl App {
             return;
         }
         self.fetching = true;
-        let repo = self.cfg.repo.trim().to_string();
+        let repo = self.active_repo();
         self.rel_status = (format!("Checking {repo} for releases…"), false);
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
@@ -433,8 +489,9 @@ impl App {
                         let stable = rels.iter().filter(|r| !r.prerelease).count();
                         self.rel_status = (
                             format!(
-                                "{} Linux builds in {repo} ({stable} stable, {} test). Up to date.",
+                                "{} {} builds in {repo} ({stable} stable, {} test). Up to date.",
                                 rels.len(),
+                                platform_label(),
                                 rels.len() - stable
                             ),
                             false,
@@ -445,6 +502,8 @@ impl App {
                                 repo,
                                 fetched: now_secs(),
                                 releases: rels.clone(),
+                                platform: platform_label().into(),
+                                gpu: detect_gpu().vendor,
                             },
                         );
                         self.releases = rels;
@@ -507,6 +566,26 @@ impl App {
                     Ok(Some(p)) => match target {
                         PickTarget::GameDir | PickTarget::GameFile => self.cfg.game_path = p,
                         PickTarget::MfgFile => self.cfg.mfg_dll_path = p,
+                        PickTarget::ConfigImport => match fs::read_to_string(&p)
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<Config>(&s).ok())
+                        {
+                            Some(imported) => {
+                                if let Err(e) = write_json(&config_file(), &imported) {
+                                    self.alert("Import failed", e.to_string());
+                                    return;
+                                }
+                                self.cfg = load_config();
+                                self.saved = self.cfg.clone();
+                                self.refresh_installed();
+                                self.refresh_releases();
+                                self.log_line("[launcher] Imported settings.\n");
+                            }
+                            None => self.alert(
+                                "Import failed",
+                                "The selected file is not a valid launcher settings JSON file.",
+                            ),
+                        },
                         PickTarget::Proton => {
                             self.cfg.proton_path = p;
                             self.proton_custom = true;
@@ -541,6 +620,11 @@ impl App {
                 false,
                 "MFG Unlocker DLL".to_string(),
                 self.cfg.mfg_dll_path.clone(),
+            ),
+            PickTarget::ConfigImport => (
+                false,
+                "Import launcher settings".to_string(),
+                config_file().to_string_lossy().into_owned(),
             ),
             PickTarget::Proton => {
                 let steam = home().join(".steam/steam/compatibilitytools.d");
@@ -705,6 +789,10 @@ impl App {
         let Some((_, env)) = self.prepare(true) else {
             return;
         };
+        if self.is_neo() {
+            self.launch_game();
+            return;
+        }
         if resolve_game(&self.cfg.game_path).is_none() {
             self.page = Page::Settings;
             self.alert(
@@ -724,6 +812,22 @@ impl App {
         let Some((inst, env)) = self.prepare(true) else {
             return;
         };
+        if self.is_neo() {
+            let script = inst.root_dir.join(if self.cfg.console == "series-s" {
+                "series-s.cmd"
+            } else {
+                "series-x.cmd"
+            });
+            let cmd = vec![
+                "cmd.exe".to_string(),
+                "/C".to_string(),
+                script.to_string_lossy().into_owned(),
+            ];
+            if self.start_process(Kind::Play, &inst.meta.tag, cmd, inst.root_dir, env) {
+                self.play_status = format!("Running Neo {}", inst.meta.tag);
+            }
+            return;
+        }
         let Some(game) = resolve_game(&self.cfg.game_path) else {
             return;
         };
@@ -766,6 +870,17 @@ impl App {
 
     fn run_setup(&mut self, check_only: bool) {
         if self.running.is_some() {
+            return;
+        }
+        if cfg!(windows) {
+            self.alert(
+                "Proton setup unavailable",
+                "This is the native Windows build. Proton setup is only available on Linux.",
+            );
+            return;
+        }
+        if self.is_neo() {
+            self.alert("Neo setup", "Neo packages include their own configure.cmd and copy-from-larp.cmd tools. Use those from the installed LarpNeo folder.");
             return;
         }
         let Some((inst, env)) = self.prepare(!check_only) else {
@@ -1001,11 +1116,22 @@ impl App {
                 let p = self.data_dir();
                 self.open_dir(p);
             }
-            Act::OpenVersionsDir => self.open_dir(versions_dir()),
+            Act::OpenVersionsDir => self.open_dir(versions_dir_for(self.is_neo())),
+            Act::ExportConfig => {
+                let path = data_home().join("larp-launcher").join("config-export.json");
+                match write_json(&path, &self.cfg) {
+                    Ok(()) => self.alert(
+                        "Settings exported",
+                        format!("Saved to:\n{}", path.display()),
+                    ),
+                    Err(e) => self.alert("Export failed", e.to_string()),
+                }
+            }
             Act::OpenUrl(url) => {
                 open_with_xdg(&url);
             }
             Act::InstallMfg => self.install_mfg(),
+            Act::SetNeo(neo) => self.switch_channel(neo),
         }
     }
 
@@ -1022,7 +1148,10 @@ impl App {
                 ui.add_space(24.0);
                 ui.horizontal(|ui| {
                     ui.add_space(22.0);
-                    ui.label(RichText::new("LARP").size(28.0).strong());
+                    ui.label(RichText::new(if self.is_neo() { "LARP NEO" } else { "LARP" }).size(24.0).strong());
+                    if self.is_neo() {
+                        ui.small_button("?").on_hover_text("LarpCity Neo is the experimental Windows C++ edition. It installs separately in LarpNeo and does not replace regular LarpCity.");
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.add_space(22.0);
@@ -1054,7 +1183,7 @@ impl App {
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(rect.min, Vec2::new(4.0, rect.height())),
                             0.0,
-                            GREEN,
+                            self.accent(),
                         );
                     }
                     ui.painter().text(
@@ -1072,6 +1201,18 @@ impl App {
                     }
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        ui.label(muted("Mode"));
+                        let before = self.cfg.neo_enabled;
+                        ui.add_enabled_ui(cfg!(windows), |ui| {
+                            ui.selectable_value(&mut self.cfg.neo_enabled, false, "Normal");
+                            ui.selectable_value(&mut self.cfg.neo_enabled, true, "Neo");
+                        });
+                        if before != self.cfg.neo_enabled {
+                            acts.push(Act::SetNeo(self.cfg.neo_enabled));
+                        }
+                    });
                     ui.add_space(18.0);
                     ui.horizontal(|ui| {
                         ui.add_space(22.0);
@@ -1179,9 +1320,9 @@ impl App {
                         let (text, fill) = if running_play {
                             ("Stop", RED)
                         } else if busy_setup {
-                            ("Setting up…", GREEN)
+                            ("Setting up…", self.accent())
                         } else {
-                            ("Play", GREEN)
+                            ("Play", self.accent())
                         };
                         if color_button(
                             ui,
@@ -1226,7 +1367,9 @@ impl App {
                         ui.label(RichText::new(text).color(color));
                         let link = ui.add(
                             egui::Label::new(
-                                RichText::new("Change game folder").color(OK).size(12.5),
+                                RichText::new("Change game folder")
+                                    .color(if self.is_neo() { BLUE } else { OK })
+                                    .size(12.5),
                             )
                             .sense(Sense::click()),
                         );
@@ -1354,10 +1497,13 @@ impl App {
         }
         if self.last_target != self.install_pick {
             self.last_target = self.install_pick.clone();
-            self.base_pick = self
-                .release(&self.install_pick)
-                .cloned()
-                .and_then(|r| self.suggest_base(&r));
+            self.base_pick = if self.is_neo() {
+                None
+            } else {
+                self.release(&self.install_pick)
+                    .cloned()
+                    .and_then(|r| self.suggest_base(&r))
+            };
         }
         if let Some(b) = self.base_pick.clone() {
             if !self.is_installed(&b) {
@@ -1397,6 +1543,7 @@ impl App {
                 let base_rows: Vec<(String, String)> = self
                     .installed
                     .iter()
+                    .filter(|_| !self.is_neo())
                     .filter(|i| i.meta.tag != self.install_pick)
                     .map(|i| (i.meta.tag.clone(), format!("Copy {}", i.meta.tag)))
                     .collect();
@@ -1450,7 +1597,7 @@ impl App {
                 match &self.job {
                     None => {
                         let can = target.is_some() && !installed_already;
-                        if color_button(ui, RichText::new("Install").strong(), GREEN, can, Vec2::new(120.0, 32.0)).clicked() {
+                        if color_button(ui, RichText::new("Install").strong(), self.accent(), can, Vec2::new(120.0, 32.0)).clicked() {
                             acts.push(Act::Install);
                         }
                     }
@@ -1459,7 +1606,7 @@ impl App {
                         let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
                         let detail = if total > 0 { format!("{stage} {}: {} of {}", job.tag, fmt_size(done), fmt_size(total)) } else { format!("{stage} {}…", job.tag) };
                         ui.horizontal(|ui| {
-                            ui.add(egui::ProgressBar::new(frac).desired_width((ui.available_width() - 110.0).max(100.0)).fill(GREEN).text(detail));
+                            ui.add(egui::ProgressBar::new(frac).desired_width((ui.available_width() - 110.0).max(100.0)).fill(self.accent()).text(detail));
                             if button(ui, "Cancel").clicked() {
                                 acts.push(Act::CancelInstall);
                             }
@@ -1528,6 +1675,7 @@ impl App {
     }
 
     fn page_settings(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let neo_before = self.cfg.neo_enabled;
         egui::CentralPanel::default().frame(page_frame(18)).show(ctx, |ui| {
             ui.label(RichText::new("Settings").size(26.0).strong());
             ui.add_space(8.0);
@@ -1538,6 +1686,25 @@ impl App {
                         ui.label(RichText::new(format!("{} build", platform_label())).color(OK));
                         ui.label(muted(format!("GPU: {}", self.gpu.name)));
                         ui.label(muted("Only releases matching this platform and GPU are shown."));
+                    });
+                    ui.end_row();
+
+                    ui.label("Build channel");
+                    ui.vertical(|ui| {
+                        let mut neo = self.cfg.neo_enabled;
+                        let response = ui.add_enabled(
+                            cfg!(windows),
+                            egui::Checkbox::new(&mut neo, "Use LarpCity Neo (experimental C++ build)"),
+                        );
+                        if response.changed() {
+                            self.cfg.neo_enabled = neo;
+                        }
+                        if self.cfg.neo_enabled {
+                            ui.label(RichText::new("Neo versions are Windows-only and install into a separate LarpNeo store.").color(WARN).size(12.5));
+                            ui.label(muted(format!("Repository: {}", self.cfg.neo_repo)));
+                        } else {
+                            ui.label(muted("Regular LarpCity builds use the Rust launcher and the regular Larp folder."));
+                        }
                     });
                     ui.end_row();
 
@@ -1637,7 +1804,7 @@ impl App {
                     });
                     ui.end_row();
 
-                    if cfg!(windows) {
+                    if cfg!(windows) && !self.is_neo() {
                         ui.label("MFG Unlocker");
                         ui.vertical(|ui| {
                             ui.checkbox(&mut self.cfg.mfg_enabled, "Enable MFG Unlocker");
@@ -1658,12 +1825,17 @@ impl App {
                     ui.label("Releases from");
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.cfg.repo).desired_width(300.0));
+                            let repo = if self.cfg.neo_enabled { &mut self.cfg.neo_repo } else { &mut self.cfg.repo };
+                            ui.add(egui::TextEdit::singleline(repo).desired_width(300.0));
                             if button(ui, "Reset").clicked() {
-                                self.cfg.repo = DEFAULT_REPO.to_string();
+                                if self.cfg.neo_enabled {
+                                    self.cfg.neo_repo = "larpcity/larpcity-neo".to_string();
+                                } else {
+                                    self.cfg.repo = DEFAULT_REPO.to_string();
+                                }
                             }
                         });
-                        ui.label(muted("GitHub owner/repository. Press Refresh on the Versions page after changing it."));
+                        ui.label(muted("GitHub owner/repository for the active build channel. Press Refresh on Versions after changing it."));
                     });
                     ui.end_row();
 
@@ -1671,29 +1843,63 @@ impl App {
                     ui.checkbox(&mut self.cfg.minimize_on_play, "Minimize the launcher while the game runs");
                     ui.end_row();
 
-                    ui.label("Proton setup");
-                    ui.vertical(|ui| {
-                        let idle = self.running.is_none();
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.add_enabled(idle, egui::Button::new("Run setup")).clicked() {
-                                acts.push(Act::RunSetup(false));
-                            }
-                            if ui.add_enabled(idle, egui::Button::new("Check setup")).clicked() {
-                                acts.push(Act::RunSetup(true));
-                            }
-                            if button(ui, "Saves and prefix folder").clicked() {
-                                acts.push(Act::OpenDataDir);
-                            }
-                            if button(ui, "Versions folder").clicked() {
-                                acts.push(Act::OpenVersionsDir);
-                            }
-                        });
-                        ui.label(muted("Run setup once before the first launch. It creates the Proton prefix and installs d3dcompiler_47 (needs winetricks)."));
+                    ui.label("Settings files");
+                    ui.horizontal_wrapped(|ui| {
+                        if button(ui, "Export settings").clicked() {
+                            acts.push(Act::ExportConfig);
+                        }
+                        if button(ui, "Import settings…").clicked() {
+                            acts.push(Act::Browse(PickTarget::ConfigImport));
+                        }
+                        ui.label(muted("JSON format; includes the active channel, paths, and log preferences."));
                     });
                     ui.end_row();
+
+                    ui.label("Logs");
+                    ui.vertical(|ui| {
+                        egui::ComboBox::from_id_salt("log_level").selected_text(format!("Log level: {}", self.cfg.log_level)).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.cfg.log_level, "quiet".into(), "Quiet");
+                            ui.selectable_value(&mut self.cfg.log_level, "info".into(), "Info");
+                            ui.selectable_value(&mut self.cfg.log_level, "debug".into(), "Debug");
+                        });
+                        ui.checkbox(&mut self.cfg.log_to_file, "Keep game output in last-run.log");
+                    });
+                    ui.end_row();
+
+                    if !cfg!(windows) {
+                        ui.label("Proton setup");
+                        ui.vertical(|ui| {
+                            let idle = self.running.is_none();
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.add_enabled(idle, egui::Button::new("Run setup")).clicked() {
+                                    acts.push(Act::RunSetup(false));
+                                }
+                                if ui.add_enabled(idle, egui::Button::new("Check setup")).clicked() {
+                                    acts.push(Act::RunSetup(true));
+                                }
+                                if button(ui, "Saves and prefix folder").clicked() {
+                                    acts.push(Act::OpenDataDir);
+                                }
+                                if button(ui, "Versions folder").clicked() {
+                                    acts.push(Act::OpenVersionsDir);
+                                }
+                            });
+                            ui.label(muted("Run setup once before the first launch. It creates the Proton prefix and installs d3dcompiler_47 (needs winetricks)."));
+                        });
+                        ui.end_row();
+                    }
                 });
             });
         });
+        if neo_before != self.cfg.neo_enabled {
+            setup_style(&self.ctx, self.cfg.neo_enabled);
+            self.releases.clear();
+            self.install_pick.clear();
+            self.base_pick = None;
+            self.refresh_installed();
+            self.rescan_protons();
+            self.refresh_releases();
+        }
     }
 
     fn page_guides(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
@@ -1798,7 +2004,7 @@ impl App {
             Dialog::SetupFirst => (
                 "Proton setup has not been run".into(),
                 "Without it ray tracing stays off and the world can render black. Run setup now?".into(),
-                vec![("Run setup", Some(GREEN), 1), ("Play anyway", None, 2), ("Cancel", None, 0)],
+                vec![("Run setup", Some(self.accent()), 1), ("Play anyway", None, 2), ("Cancel", None, 0)],
             ),
             Dialog::ConfirmQuit(x) => ("Quit launcher".into(), x.clone(), vec![("Quit", Some(RED), 1), ("Stay", None, 0)]),
         };

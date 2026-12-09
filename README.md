@@ -11,8 +11,25 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - Built-in guides for NVIDIA Streamline, MFG Unlocker, and OptiScaler/OptiFiner.
 - User-provided MFG DLL installation into the selected Windows build.
 - Release notes, logs, version management, update-over-copy installs, and checksum validation.
+- Blue UI theme with persistent settings, JSON import/export, and configurable log level.
+- Optional Windows-only LarpCity Neo mode for the experimental C++ builds, with a separate
+  `LarpNeo` version store and launch commands.
 
 The launcher does not bundle or download third-party Streamline, MFG Unlocker, or OptiScaler DLLs. Bring your own files and follow their licenses.
+
+## LarpCity Neo
+
+On Windows, enable **Settings → Build channel → Use LarpCity Neo** to switch the Versions
+page to the experimental C++ repository at `larpcity/larpcity-neo`. Neo releases are installed
+separately from regular LarpCity versions and launch through their bundled `series-x.cmd` or
+`series-s.cmd` command. Neo is experimental, Windows-only, and should always be installed in
+its own `LarpNeo` folder; it does not replace a regular `Larp` install.
+
+## Settings backup
+
+Use **Settings → Export settings** to write `config-export.json` in the launcher data folder,
+or **Import settings…** to restore a JSON settings file. The export contains launcher paths,
+the active release channel, and log preferences, but never includes game files or third-party DLLs.
 
 ## Build
 
