@@ -1,0 +1,1918 @@
+mod core;
+
+use crate::core::*;
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Sense, Stroke,
+    TextStyle, UiBuilder, Vec2,
+};
+use std::fs::File;
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const BG: Color32 = Color32::from_rgb(0x23, 0x25, 0x27);
+const SIDE: Color32 = Color32::from_rgb(0x1a, 0x1b, 0x1d);
+const PANEL: Color32 = Color32::from_rgb(0x2e, 0x30, 0x33);
+const PANEL2: Color32 = Color32::from_rgb(0x38, 0x3b, 0x3f);
+const BORDER: Color32 = Color32::from_rgb(0x4a, 0x4d, 0x52);
+const TEXT: Color32 = Color32::from_rgb(0xec, 0xeb, 0xe8);
+const MUTED: Color32 = Color32::from_rgb(0xa2, 0xa6, 0xac);
+const GREEN: Color32 = Color32::from_rgb(0x3c, 0x85, 0x27);
+const RED: Color32 = Color32::from_rgb(0xb3, 0x41, 0x2f);
+const SEL: Color32 = Color32::from_rgb(0x3f, 0x4d, 0x3b);
+const OK: Color32 = Color32::from_rgb(0x7f, 0xc1, 0x6a);
+const WARN: Color32 = Color32::from_rgb(0xe0, 0xb2, 0x52);
+
+#[derive(PartialEq, Clone, Copy)]
+enum Page {
+    Play,
+    Versions,
+    Settings,
+    Guides,
+    Logs,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Play,
+    Setup,
+}
+
+#[derive(Clone, Copy)]
+enum PickTarget {
+    GameDir,
+    GameFile,
+    Proton,
+    MfgFile,
+}
+
+enum Msg {
+    Releases(String, Result<Vec<Release>, String>),
+    InstallDone(String, Result<(), Option<String>>),
+    Log(String),
+    ProcExit {
+        id: u64,
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+    Picked(PickTarget, Result<Option<String>, String>),
+}
+
+enum Dialog {
+    Alert(String, String),
+    ConfirmStop,
+    ConfirmUninstall(String),
+    SetupFirst,
+    ConfirmQuit(String),
+}
+
+enum Act {
+    Goto(Page),
+    Play,
+    RunSetup(bool),
+    Refresh,
+    Install,
+    CancelInstall,
+    UseVersion(String),
+    Uninstall(String),
+    OpenVersion(String),
+    ReleasePage(String),
+    Browse(PickTarget),
+    Rescan,
+    ClearLog,
+    CopyLog,
+    OpenPlayLog,
+    OpenDataDir,
+    OpenVersionsDir,
+    OpenUrl(String),
+    InstallMfg,
+}
+
+struct InstallJob {
+    tag: String,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<Mutex<(String, u64, u64)>>,
+}
+
+struct Running {
+    id: u64,
+    pid: i32,
+    kind: Kind,
+    tag: String,
+    stop_at: Arc<AtomicU64>,
+}
+
+struct App {
+    ctx: egui::Context,
+    tx: mpsc::Sender<Msg>,
+    rx: mpsc::Receiver<Msg>,
+    cfg: Config,
+    saved: Config,
+    page: Page,
+    releases: Vec<Release>,
+    rel_status: (String, bool),
+    fetching: bool,
+    installed: Vec<Installed>,
+    install_pick: String,
+    base_pick: Option<String>,
+    last_target: String,
+    job: Option<InstallJob>,
+    running: Option<Running>,
+    next_id: u64,
+    play_status: String,
+    log: String,
+    protons: Vec<ProtonInstall>,
+    proton_custom: bool,
+    picking: bool,
+    dialog: Option<Dialog>,
+    allow_close: bool,
+    umu_found: bool,
+    umu_checked: Instant,
+    gpu: GpuInfo,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn take_utf8(pending: &mut Vec<u8>, last: bool) -> String {
+    match std::str::from_utf8(pending) {
+        Ok(s) => {
+            let s = s.to_string();
+            pending.clear();
+            s
+        }
+        Err(e) if e.error_len().is_none() && !last => {
+            let valid = e.valid_up_to();
+            let s = String::from_utf8_lossy(&pending[..valid]).into_owned();
+            pending.drain(..valid);
+            s
+        }
+        Err(_) => {
+            let s = String::from_utf8_lossy(pending).into_owned();
+            pending.clear();
+            s
+        }
+    }
+}
+
+fn setup_style(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.text_styles = [
+        (
+            TextStyle::Heading,
+            FontId::new(26.0, FontFamily::Proportional),
+        ),
+        (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
+        (
+            TextStyle::Button,
+            FontId::new(14.5, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Small,
+            FontId::new(12.5, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Monospace,
+            FontId::new(13.0, FontFamily::Monospace),
+        ),
+    ]
+    .into();
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(14.0, 7.0);
+    style.spacing.interact_size.y = 30.0;
+    let v = &mut style.visuals;
+    v.panel_fill = BG;
+    v.window_fill = PANEL;
+    v.extreme_bg_color = PANEL;
+    v.faint_bg_color = PANEL;
+    v.window_stroke = Stroke::new(1.0_f32, BORDER);
+    v.selection.bg_fill = SEL;
+    v.selection.stroke = Stroke::new(1.0_f32, OK);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    let r = CornerRadius::same(4);
+    for (w, fill, text) in [
+        (&mut v.widgets.inactive, PANEL2, TEXT),
+        (&mut v.widgets.hovered, BORDER, Color32::WHITE),
+        (&mut v.widgets.active, SEL, Color32::WHITE),
+        (&mut v.widgets.open, PANEL2, TEXT),
+    ] {
+        w.bg_fill = fill;
+        w.weak_bg_fill = fill;
+        w.corner_radius = r;
+        w.fg_stroke = Stroke::new(1.0_f32, text);
+    }
+    v.widgets.inactive.bg_stroke = Stroke::NONE;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, MUTED);
+    ctx.set_style(style);
+}
+
+fn button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(text))
+}
+
+fn color_button(
+    ui: &mut egui::Ui,
+    text: RichText,
+    fill: Color32,
+    enabled: bool,
+    min: Vec2,
+) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(text.color(Color32::WHITE))
+            .fill(fill)
+            .min_size(min),
+    )
+}
+
+fn muted(text: impl Into<String>) -> RichText {
+    RichText::new(text.into()).color(MUTED).size(12.5)
+}
+
+fn guide_card(ui: &mut egui::Ui, title: &str, subtitle: &str, content: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE
+        .fill(PANEL)
+        .inner_margin(16)
+        .corner_radius(4)
+        .show(ui, |ui| {
+            ui.label(RichText::new(title).size(16.0).strong());
+            ui.label(muted(subtitle));
+            ui.add_space(6.0);
+            content(ui);
+        });
+    ui.add_space(10.0);
+}
+
+fn page_frame(bottom: i8) -> egui::Frame {
+    egui::Frame::NONE.fill(BG).inner_margin(Margin {
+        left: 36,
+        right: 36,
+        top: 28,
+        bottom,
+    })
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_style(&cc.egui_ctx);
+        let (tx, rx) = mpsc::channel();
+        let cfg = load_config();
+        cleanup_partials();
+        let mut app = App {
+            ctx: cc.egui_ctx.clone(),
+            tx,
+            rx,
+            saved: cfg.clone(),
+            proton_custom: false,
+            cfg,
+            page: Page::Play,
+            releases: Vec::new(),
+            rel_status: (String::new(), false),
+            fetching: false,
+            installed: Vec::new(),
+            install_pick: String::new(),
+            base_pick: None,
+            last_target: String::new(),
+            job: None,
+            running: None,
+            next_id: 1,
+            play_status: String::new(),
+            log: String::new(),
+            protons: Vec::new(),
+            picking: false,
+            dialog: None,
+            allow_close: false,
+            umu_found: true,
+            umu_checked: Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
+            gpu: detect_gpu(),
+        };
+        if let Ok(text) = std::fs::read_to_string(releases_cache()) {
+            if let Ok(c) = serde_json::from_str::<ReleaseCache>(&text) {
+                if c.repo == app.cfg.repo {
+                    app.releases = c.releases;
+                    app.rel_status = ("Saved list. Checking for new releases…".into(), false);
+                }
+            }
+        }
+        app.refresh_installed();
+        app.rescan_protons();
+        app.refresh_releases();
+        app
+    }
+
+    // ---------------------------------------------------------------- data
+
+    fn save(&mut self) {
+        if self.cfg != self.saved {
+            if let Err(e) = save_config(&self.cfg) {
+                self.log_line(&format!("[launcher] Could not save settings: {e}\n"));
+            }
+            self.saved = self.cfg.clone();
+        }
+    }
+
+    fn refresh_installed(&mut self) {
+        self.installed = installed_versions();
+        if !self
+            .installed
+            .iter()
+            .any(|i| i.meta.tag == self.cfg.selected_version)
+        {
+            self.cfg.selected_version = self
+                .installed
+                .first()
+                .map(|i| i.meta.tag.clone())
+                .unwrap_or_default();
+        }
+        self.last_target.clear(); // recompute the suggested base
+    }
+
+    fn rescan_protons(&mut self) {
+        if cfg!(windows) {
+            self.protons.clear();
+            self.cfg.proton_path.clear();
+            self.proton_custom = false;
+            return;
+        }
+        self.protons = detect_protons();
+        let p = self.cfg.proton_path.trim();
+        self.proton_custom =
+            !p.is_empty() && !self.protons.iter().any(|x| x.path.to_string_lossy() == p);
+    }
+
+    fn refresh_releases(&mut self) {
+        if self.fetching {
+            return;
+        }
+        self.fetching = true;
+        let repo = self.cfg.repo.trim().to_string();
+        self.rel_status = (format!("Checking {repo} for releases…"), false);
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let r = fetch_releases(&repo);
+            let _ = tx.send(Msg::Releases(repo, r));
+            ctx.request_repaint();
+        });
+    }
+
+    fn release(&self, tag: &str) -> Option<&Release> {
+        self.releases.iter().find(|r| r.tag == tag)
+    }
+
+    fn installed_by_tag(&self, tag: &str) -> Option<&Installed> {
+        self.installed.iter().find(|i| i.meta.tag == tag)
+    }
+
+    fn is_installed(&self, tag: &str) -> bool {
+        self.installed_by_tag(tag).is_some()
+    }
+
+    fn running_play(&self) -> bool {
+        matches!(&self.running, Some(r) if r.kind == Kind::Play)
+    }
+
+    fn alert(&mut self, title: &str, text: impl Into<String>) {
+        self.dialog = Some(Dialog::Alert(title.into(), text.into()));
+    }
+
+    fn log_line(&mut self, text: &str) {
+        self.log.push_str(text);
+        if self.log.len() > 400_000 {
+            let mut cut = self.log.len() - 300_000;
+            while !self.log.is_char_boundary(cut) {
+                cut += 1;
+            }
+            if let Some(nl) = self.log[cut..].find('\n') {
+                cut += nl + 1;
+            }
+            self.log.drain(..cut);
+        }
+    }
+
+    /// The installed version closest in time to `target`: the newest older one, else the oldest newer one.
+    fn suggest_base(&self, target: &Release) -> Option<String> {
+        let older = self
+            .installed
+            .iter()
+            .find(|i| i.meta.published < target.published && i.meta.tag != target.tag);
+        let newer = self
+            .installed
+            .iter()
+            .rev()
+            .find(|i| i.meta.published > target.published && i.meta.tag != target.tag);
+        older.or(newer).map(|i| i.meta.tag.clone())
+    }
+
+    fn visible_releases(&self) -> Vec<&Release> {
+        self.releases
+            .iter()
+            .filter(|r| !r.prerelease || self.cfg.show_test_builds || r.tag == self.install_pick)
+            .collect()
+    }
+
+    // ---------------------------------------------------------------- messages
+
+    fn handle(&mut self, m: Msg) {
+        match m {
+            Msg::Releases(repo, res) => {
+                self.fetching = false;
+                match res {
+                    Ok(rels) => {
+                        let stable = rels.iter().filter(|r| !r.prerelease).count();
+                        self.rel_status = (
+                            format!(
+                                "{} Linux builds in {repo} ({stable} stable, {} test). Up to date.",
+                                rels.len(),
+                                rels.len() - stable
+                            ),
+                            false,
+                        );
+                        let _ = write_json(
+                            &releases_cache(),
+                            &ReleaseCache {
+                                repo,
+                                fetched: now_secs(),
+                                releases: rels.clone(),
+                            },
+                        );
+                        self.releases = rels;
+                    }
+                    Err(e) => self.rel_status = (e, true),
+                }
+            }
+            Msg::InstallDone(tag, res) => {
+                self.job = None;
+                match res {
+                    Ok(()) => {
+                        self.log_line(&format!("[launcher] Installed {tag}.\n"));
+                        self.refresh_installed();
+                    }
+                    Err(None) => {
+                        self.log_line(&format!("[launcher] Install of {tag} cancelled.\n"))
+                    }
+                    Err(Some(e)) => {
+                        self.log_line(&format!("[launcher] Install of {tag} failed: {e}\n"));
+                        self.alert("Install failed", e);
+                    }
+                }
+            }
+            Msg::Log(s) => self.log_line(&s),
+            Msg::ProcExit { id, code, signal } => {
+                if self.running.as_ref().map(|r| r.id) != Some(id) {
+                    return;
+                }
+                let Some(r) = self.running.take() else { return };
+                let what = if r.kind == Kind::Play {
+                    "Game"
+                } else {
+                    "Proton setup"
+                };
+                let how = match (code, signal) {
+                    (Some(c), _) => format!("exit code {c}"),
+                    (None, Some(s)) => format!("signal {s}"),
+                    _ => "an unknown status".into(),
+                };
+                self.log_line(&format!("[launcher] {what} finished with {how}.\n"));
+                if r.kind == Kind::Play {
+                    self.play_status = match code {
+                        Some(0) => "Game closed".into(),
+                        Some(78) => {
+                            "This GPU has no DirectX ray tracing (code 78). See Logs.".into()
+                        }
+                        Some(c) => format!("Exited with code {c}. See Logs."),
+                        None => "Game stopped".into(),
+                    };
+                    if self.cfg.minimize_on_play {
+                        self.ctx
+                            .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+            }
+            Msg::Picked(target, res) => {
+                self.picking = false;
+                match res {
+                    Ok(Some(p)) => match target {
+                        PickTarget::GameDir | PickTarget::GameFile => self.cfg.game_path = p,
+                        PickTarget::MfgFile => self.cfg.mfg_dll_path = p,
+                        PickTarget::Proton => {
+                            self.cfg.proton_path = p;
+                            self.proton_custom = true;
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(e) => self.alert("No file chooser", e),
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- actions
+
+    fn browse(&mut self, target: PickTarget) {
+        if self.picking {
+            return;
+        }
+        self.picking = true;
+        let (folder, title, start) = match target {
+            PickTarget::GameDir => (
+                true,
+                format!("Folder with {GAME_EXE_NAME}"),
+                self.cfg.game_path.clone(),
+            ),
+            PickTarget::GameFile => (
+                false,
+                "Game executable".to_string(),
+                self.cfg.game_path.clone(),
+            ),
+            PickTarget::MfgFile => (
+                false,
+                "MFG Unlocker DLL".to_string(),
+                self.cfg.mfg_dll_path.clone(),
+            ),
+            PickTarget::Proton => {
+                let steam = home().join(".steam/steam/compatibilitytools.d");
+                let start = if self.cfg.proton_path.is_empty() {
+                    steam.to_string_lossy().into_owned()
+                } else {
+                    self.cfg.proton_path.clone()
+                };
+                (true, "Proton folder".to_string(), start)
+            }
+        };
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let r = pick_path(folder, &title, &start);
+            let _ = tx.send(Msg::Picked(target, r));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_install(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(rel) = self.release(&self.install_pick).cloned() else {
+            return;
+        };
+        if self.is_installed(&rel.tag) {
+            return;
+        }
+        let base = self
+            .base_pick
+            .as_ref()
+            .and_then(|t| self.installed_by_tag(t))
+            .cloned();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Mutex::new(("Starting".to_string(), 0u64, 0u64)));
+        self.job = Some(InstallJob {
+            tag: rel.tag.clone(),
+            cancel: cancel.clone(),
+            progress: progress.clone(),
+        });
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let report = |stage: &str, done: u64, total: u64| {
+                if let Ok(mut p) = progress.lock() {
+                    *p = (stage.to_string(), done, total);
+                }
+            };
+            let res = match install(&rel, base.as_ref(), &report, &cancel) {
+                Ok(()) => Ok(()),
+                Err(InstallError::Cancelled) => Err(None),
+                Err(InstallError::Failed(e)) => Err(Some(e)),
+            };
+            let _ = tx.send(Msg::InstallDone(rel.tag.clone(), res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn install_mfg(&mut self) {
+        if !cfg!(windows) {
+            self.alert(
+                "Windows only",
+                "MFG Unlocker integration is available in the Windows build.",
+            );
+            return;
+        }
+        let Some(source) = (!self.cfg.mfg_dll_path.trim().is_empty())
+            .then(|| PathBuf::from(self.cfg.mfg_dll_path.trim()))
+        else {
+            self.alert(
+                "Choose an MFG DLL",
+                "Select your own MFGUnlocker.dll or winmm.dll first.",
+            );
+            return;
+        };
+        if !source.is_file() {
+            self.alert(
+                "MFG DLL not found",
+                format!("The selected file does not exist:\n{}", source.display()),
+            );
+            return;
+        }
+        let Some(inst) = self.installed_by_tag(&self.cfg.selected_version).cloned() else {
+            self.alert(
+                "No version installed",
+                "Install and select a Windows LARP version first.",
+            );
+            return;
+        };
+        let Some(name) = source.file_name() else {
+            return;
+        };
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        if lower != "mfgunlocker.dll" && lower != "winmm.dll" {
+            self.alert("Unsupported file", "Choose MFGUnlocker.dll or winmm.dll.");
+            return;
+        }
+        let target_dir = inst.root_dir.join("mfg");
+        let target = target_dir.join(name);
+        match std::fs::create_dir_all(&target_dir).and_then(|_| std::fs::copy(&source, &target)) {
+            Ok(_) => {
+                self.cfg.mfg_enabled = true;
+                self.log_line(&format!(
+                    "[launcher] Installed MFG Unlocker as {} and enabled LARP_MFG_UNLOCKER.\n",
+                    target.display()
+                ));
+                self.alert(
+                    "MFG Unlocker enabled",
+                    format!(
+                        "Copied the DLL to:\n{}\n\nIt will be loaded for {} on the next launch.",
+                        target.display(),
+                        inst.meta.tag
+                    ),
+                );
+            }
+            Err(e) => self.alert("Could not install MFG DLL", e.to_string()),
+        }
+    }
+
+    fn prepare(&mut self, need_umu: bool) -> Option<(Installed, Vec<(String, String)>)> {
+        let Some(inst) = self.installed_by_tag(&self.cfg.selected_version).cloned() else {
+            self.page = Page::Versions;
+            self.alert(
+                "No version installed",
+                "Pick a build on the Versions page and press Install first.",
+            );
+            return None;
+        };
+        let (env, errors) = build_env(&self.cfg);
+        if !errors.is_empty() {
+            self.page = Page::Settings;
+            self.alert("Fix the environment settings", errors.join("\n"));
+            return None;
+        }
+        if cfg!(windows) {
+            return Some((inst, env));
+        }
+        let proton = self.cfg.proton_path.trim().to_string();
+        if !proton.is_empty() {
+            let p = env_get(&env, "PROTONPATH").unwrap_or_default();
+            if !PathBuf::from(&p).join("proton").is_file() {
+                let msg = format!("The Proton folder in Settings has no “proton” file:\n{proton}\n\nChoose another Proton, or switch to Automatic.");
+                self.page = Page::Settings;
+                self.alert("Proton folder is not valid", msg);
+                return None;
+            }
+        }
+        if need_umu && !command_exists("umu-run", &env) {
+            self.alert("umu-run was not found", "Install umu-launcher from your distribution's packages or from\nhttps://github.com/Open-Wine-Components/umu-launcher\nthen try again.");
+            return None;
+        }
+        Some((inst, env))
+    }
+
+    fn on_play(&mut self) {
+        if let Some(r) = &self.running {
+            if r.kind == Kind::Play {
+                self.dialog = Some(Dialog::ConfirmStop);
+            }
+            return;
+        }
+        let Some((_, env)) = self.prepare(true) else {
+            return;
+        };
+        if resolve_game(&self.cfg.game_path).is_none() {
+            self.page = Page::Settings;
+            self.alert(
+                "Choose your game first",
+                format!("Set the folder that contains {GAME_EXE_NAME} in Settings."),
+            );
+            return;
+        }
+        if !prefix_ready(&env) {
+            self.dialog = Some(Dialog::SetupFirst);
+            return;
+        }
+        self.launch_game();
+    }
+
+    fn launch_game(&mut self) {
+        let Some((inst, env)) = self.prepare(true) else {
+            return;
+        };
+        let Some(game) = resolve_game(&self.cfg.game_path) else {
+            return;
+        };
+        let script = inst
+            .root_dir
+            .join(runtime_dir_name())
+            .join(run_script_name());
+        let mut cmd = if cfg!(windows) {
+            vec![
+                "cmd.exe".to_string(),
+                "/C".to_string(),
+                script.to_string_lossy().into_owned(),
+                game.to_string_lossy().into_owned(),
+            ]
+        } else {
+            vec![
+                "bash".to_string(),
+                script.to_string_lossy().into_owned(),
+                game.to_string_lossy().into_owned(),
+            ]
+        };
+        if self.cfg.console == "series-s" {
+            cmd.push("--console".into());
+            cmd.push("series-s".into());
+        }
+        if self.start_process(
+            Kind::Play,
+            &inst.meta.tag,
+            cmd,
+            inst.root_dir.join(runtime_dir_name()),
+            env,
+        ) {
+            self.play_status = format!("Running {}", inst.meta.tag);
+            if self.cfg.minimize_on_play {
+                self.ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        }
+    }
+
+    fn run_setup(&mut self, check_only: bool) {
+        if self.running.is_some() {
+            return;
+        }
+        let Some((inst, env)) = self.prepare(!check_only) else {
+            return;
+        };
+        let script = inst
+            .root_dir
+            .join(runtime_dir_name())
+            .join(setup_script_name());
+        let mut cmd = if cfg!(windows) {
+            vec![
+                "cmd.exe".to_string(),
+                "/C".to_string(),
+                script.to_string_lossy().into_owned(),
+            ]
+        } else {
+            vec!["bash".to_string(), script.to_string_lossy().into_owned()]
+        };
+        if check_only {
+            cmd.push("--check".into());
+        }
+        if self.start_process(
+            Kind::Setup,
+            &inst.meta.tag,
+            cmd,
+            inst.root_dir.join(runtime_dir_name()),
+            env,
+        ) {
+            self.page = Page::Logs;
+        }
+    }
+
+    fn start_process(
+        &mut self,
+        kind: Kind,
+        tag: &str,
+        cmd: Vec<String>,
+        cwd: PathBuf,
+        env: Vec<(String, String)>,
+    ) -> bool {
+        let spawned = (|| -> std::io::Result<std::process::Child> {
+            std::fs::create_dir_all(cache_dir())?;
+            let out = File::create(run_log())?;
+            let err = out.try_clone()?;
+            let mut command = Command::new(&cmd[0]);
+            command
+                .args(&cmd[1..])
+                .current_dir(&cwd)
+                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .stdin(Stdio::null())
+                .stdout(out)
+                .stderr(err);
+            #[cfg(unix)]
+            command.process_group(0);
+            command.spawn()
+        })();
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(e) => {
+                self.alert("Could not start", e.to_string());
+                return false;
+            }
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let pid = child.id() as i32;
+        let stop_at = Arc::new(AtomicU64::new(0));
+        let what = if kind == Kind::Play {
+            "game"
+        } else {
+            "Proton setup"
+        };
+        self.log_line(&format!(
+            "\n[launcher] Starting {what} with {tag}: {}\n",
+            cmd.join(" ")
+        ));
+        self.running = Some(Running {
+            id,
+            pid,
+            kind,
+            tag: tag.to_string(),
+            stop_at: stop_at.clone(),
+        });
+
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let mut file = File::open(run_log()).ok();
+            let mut buf = vec![0u8; 65536];
+            let mut pending: Vec<u8> = Vec::new();
+            let mut escalated = false;
+            let send = |s: String| {
+                if !s.is_empty() {
+                    let _ = tx.send(Msg::Log(s));
+                    ctx.request_repaint();
+                }
+            };
+            let status = loop {
+                let mut got = false;
+                if let Some(f) = file.as_mut() {
+                    while let Ok(n) = f.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        pending.extend_from_slice(&buf[..n]);
+                        got = true;
+                    }
+                }
+                if got {
+                    send(take_utf8(&mut pending, false));
+                }
+                match child.try_wait() {
+                    Ok(Some(st)) => break Some(st),
+                    Ok(None) => {}
+                    Err(_) => break None,
+                }
+                let req = stop_at.load(Ordering::Relaxed);
+                if req != 0 && !escalated && now_ms() > req + 6000 {
+                    escalated = true;
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::killpg(pid, libc::SIGKILL)
+                    };
+                }
+                if !got {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            };
+            if let Some(f) = file.as_mut() {
+                let _ = f.read_to_end(&mut pending);
+            }
+            send(take_utf8(&mut pending, true));
+            let (code, signal) = status
+                .map(|s| {
+                    #[cfg(unix)]
+                    {
+                        (s.code(), s.signal())
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        (s.code(), None)
+                    }
+                })
+                .unwrap_or((None, None));
+            let _ = tx.send(Msg::ProcExit { id, code, signal });
+            ctx.request_repaint();
+        });
+        true
+    }
+
+    fn stop_process(&mut self) {
+        if let Some(r) = &self.running {
+            r.stop_at.store(now_ms(), Ordering::Relaxed);
+            #[cfg(unix)]
+            unsafe {
+                libc::killpg(r.pid, libc::SIGTERM)
+            };
+            self.log_line("[launcher] Stopping…\n");
+        }
+    }
+
+    fn open_dir(&mut self, p: PathBuf) {
+        let _ = std::fs::create_dir_all(&p);
+        if !open_with_xdg(&p.to_string_lossy()) {
+            self.alert(
+                "Could not open",
+                format!("No file manager was found. The folder is:\n{}", p.display()),
+            );
+        }
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        larp_data_dir(&build_env(&self.cfg).0)
+    }
+
+    fn apply(&mut self, act: Act) {
+        match act {
+            Act::Goto(p) => self.page = p,
+            Act::Play => self.on_play(),
+            Act::RunSetup(c) => self.run_setup(c),
+            Act::Refresh => self.refresh_releases(),
+            Act::Install => self.start_install(),
+            Act::CancelInstall => {
+                if let Some(j) = &self.job {
+                    j.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            Act::UseVersion(t) => {
+                self.cfg.selected_version = t;
+                self.page = Page::Play;
+            }
+            Act::Uninstall(t) => {
+                if matches!(&self.running, Some(r) if r.tag == t) {
+                    self.alert(
+                        "Version is running",
+                        format!("{t} is running right now. Stop it first."),
+                    );
+                } else {
+                    self.dialog = Some(Dialog::ConfirmUninstall(t));
+                }
+            }
+            Act::OpenVersion(t) => {
+                if let Some(i) = self.installed_by_tag(&t) {
+                    let p = i.root_dir.clone();
+                    self.open_dir(p);
+                }
+            }
+            Act::ReleasePage(t) => {
+                let url = self
+                    .release(&t)
+                    .map(|r| r.url.clone())
+                    .or_else(|| self.installed_by_tag(&t).map(|i| i.meta.url.clone()))
+                    .unwrap_or_default();
+                if !url.is_empty() {
+                    open_with_xdg(&url);
+                }
+            }
+            Act::Browse(t) => self.browse(t),
+            Act::Rescan => self.rescan_protons(),
+            Act::ClearLog => self.log.clear(),
+            Act::CopyLog => self.ctx.copy_text(self.log.clone()),
+            Act::OpenPlayLog => {
+                let p = self.data_dir().join("play.log");
+                if p.is_file() {
+                    open_with_xdg(&p.to_string_lossy());
+                } else {
+                    self.alert(
+                        "No play.log yet",
+                        format!("{} is created when the game runs.", p.display()),
+                    );
+                }
+            }
+            Act::OpenDataDir => {
+                let p = self.data_dir();
+                self.open_dir(p);
+            }
+            Act::OpenVersionsDir => self.open_dir(versions_dir()),
+            Act::OpenUrl(url) => {
+                open_with_xdg(&url);
+            }
+            Act::InstallMfg => self.install_mfg(),
+        }
+    }
+
+    // ---------------------------------------------------------------- pages
+
+    fn sidebar(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        egui::SidePanel::left("side")
+            .exact_width(200.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(SIDE))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(24.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    ui.label(RichText::new("LARP").size(28.0).strong());
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    ui.label(muted("Launcher"));
+                });
+                ui.add_space(22.0);
+                for (page, label) in [
+                    (Page::Play, "Play"),
+                    (Page::Versions, "Versions"),
+                    (Page::Settings, "Settings"),
+                    (Page::Guides, "Guides"),
+                    (Page::Logs, "Logs"),
+                ] {
+                    let active = self.page == page;
+                    let (rect, resp) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::click());
+                    if active || resp.hovered() {
+                        ui.painter().rect_filled(
+                            rect,
+                            0.0,
+                            if active {
+                                PANEL
+                            } else {
+                                Color32::from_rgb(0x22, 0x23, 0x25)
+                            },
+                        );
+                    }
+                    if active {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(rect.min, Vec2::new(4.0, rect.height())),
+                            0.0,
+                            GREEN,
+                        );
+                    }
+                    ui.painter().text(
+                        egui::pos2(rect.min.x + 22.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        FontId::proportional(16.0),
+                        if active { TEXT } else { MUTED },
+                    );
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        acts.push(Act::Goto(page));
+                    }
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.add_space(18.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        ui.label(muted(format!("Launcher {APP_VERSION}")));
+                    });
+                    if !self.umu_found {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(22.0);
+                            ui.vertical(|ui| {
+                                ui.set_max_width(150.0);
+                                ui.label(
+                                    RichText::new(
+                                        "umu-run is missing. Install umu-launcher to play.",
+                                    )
+                                    .color(WARN)
+                                    .size(12.5),
+                                );
+                            });
+                        });
+                    }
+                });
+            });
+    }
+
+    fn page_play(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let running_play = self.running_play();
+        let busy_setup = self.running.is_some() && !running_play;
+
+        egui::TopBottomPanel::bottom("playbar")
+            .exact_height(104.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(PANEL))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let left = egui::Rect::from_min_size(
+                    rect.min + Vec2::new(28.0, 18.0),
+                    Vec2::new(300.0, 70.0),
+                );
+                ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(muted("Version"));
+                            let tags: Vec<String> =
+                                self.installed.iter().map(|i| i.meta.tag.clone()).collect();
+                            let shown = if self.cfg.selected_version.is_empty() {
+                                "None installed".to_string()
+                            } else {
+                                self.cfg.selected_version.clone()
+                            };
+                            egui::ComboBox::from_id_salt("play_version")
+                                .width(170.0)
+                                .height(300.0)
+                                .selected_text(shown)
+                                .show_ui(ui, |ui| {
+                                    for t in &tags {
+                                        ui.selectable_value(
+                                            &mut self.cfg.selected_version,
+                                            t.clone(),
+                                            t,
+                                        );
+                                    }
+                                });
+                        });
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(muted("Console"));
+                            let shown = if self.cfg.console == "series-s" {
+                                "Series S"
+                            } else {
+                                "Series X"
+                            };
+                            egui::ComboBox::from_id_salt("play_console")
+                                .width(96.0)
+                                .selected_text(shown)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.cfg.console,
+                                        "series-x".to_string(),
+                                        "Series X",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.cfg.console,
+                                        "series-s".to_string(),
+                                        "Series S",
+                                    );
+                                });
+                        });
+                    });
+                });
+
+                // Centre the button in the space between the dropdowns and the game info.
+                let gap_l = rect.min.x + 28.0 + 300.0 + 12.0;
+                let gap_r = rect.max.x - 28.0 - 200.0 - 12.0;
+                let center = egui::Rect::from_center_size(
+                    egui::pos2((gap_l + gap_r) / 2.0, rect.center().y),
+                    Vec2::new(230.0, 84.0),
+                );
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(center)
+                        .layout(egui::Layout::top_down(egui::Align::Center)),
+                    |ui| {
+                        let (text, fill) = if running_play {
+                            ("Stop", RED)
+                        } else if busy_setup {
+                            ("Setting up…", GREEN)
+                        } else {
+                            ("Play", GREEN)
+                        };
+                        if color_button(
+                            ui,
+                            RichText::new(text).size(22.0).strong(),
+                            fill,
+                            !busy_setup,
+                            Vec2::new(210.0, 54.0),
+                        )
+                        .clicked()
+                        {
+                            acts.push(Act::Play);
+                        }
+                        ui.label(muted(self.play_status.clone()));
+                    },
+                );
+
+                let right = egui::Rect::from_min_max(
+                    egui::pos2(rect.max.x - 28.0 - 200.0, rect.min.y + 18.0),
+                    egui::pos2(rect.max.x - 28.0, rect.max.y - 10.0),
+                );
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(right)
+                        .layout(egui::Layout::top_down(egui::Align::Max)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(muted("Game"));
+                        let path = self.cfg.game_path.trim().to_string();
+                        let count = path.chars().count();
+                        let (text, color) = if path.is_empty() {
+                            ("Not set".to_string(), WARN)
+                        } else if resolve_game(&path).is_none() {
+                            ("Game not found".to_string(), WARN)
+                        } else if count > 26 {
+                            (
+                                format!("…{}", path.chars().skip(count - 25).collect::<String>()),
+                                TEXT,
+                            )
+                        } else {
+                            (path, TEXT)
+                        };
+                        ui.label(RichText::new(text).color(color));
+                        let link = ui.add(
+                            egui::Label::new(
+                                RichText::new("Change game folder").color(OK).size(12.5),
+                            )
+                            .sense(Sense::click()),
+                        );
+                        if link
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            acts.push(Act::Goto(Page::Settings));
+                        }
+                    },
+                );
+            });
+
+        egui::CentralPanel::default()
+            .frame(page_frame(18))
+            .show(ctx, |ui| {
+                let sel = self
+                    .installed_by_tag(&self.cfg.selected_version)
+                    .map(|i| i.meta.clone());
+                let (title, sub, notes) = match &sel {
+                    Some(meta) => {
+                        let (name, pre, date, body) = match self.release(&meta.tag) {
+                            Some(r) => (
+                                r.name.clone(),
+                                r.prerelease,
+                                r.published.clone(),
+                                r.body.clone(),
+                            ),
+                            None => (
+                                meta.name.clone(),
+                                meta.prerelease,
+                                meta.published.clone(),
+                                meta.body.clone(),
+                            ),
+                        };
+                        let name = if name.trim().is_empty() {
+                            meta.tag.clone()
+                        } else {
+                            name
+                        };
+                        let kind = if pre { "Test build" } else { "Stable build" };
+                        let mut sub = if date.is_empty() {
+                            kind.to_string()
+                        } else {
+                            format!("{kind}, released {}", fmt_date(&date))
+                        };
+                        if !meta.copied_from.is_empty() {
+                            sub.push_str(&format!(", built from a copy of {}", meta.copied_from));
+                        }
+                        let notes = clean_notes(&body);
+                        (
+                            name,
+                            sub,
+                            if notes.is_empty() {
+                                "No release notes.".to_string()
+                            } else {
+                                notes
+                            },
+                        )
+                    }
+                    None => (
+                        "No version installed".into(),
+                        "Open Versions, pick a build and press Install.".into(),
+                        String::new(),
+                    ),
+                };
+                ui.label(RichText::new(title).size(26.0).strong());
+                ui.label(muted(sub));
+
+                if let Some(s) = self.releases.iter().find(|r| !r.prerelease) {
+                    let newest = self
+                        .installed
+                        .iter()
+                        .map(|i| i.meta.published.as_str())
+                        .max()
+                        .unwrap_or("");
+                    if !self.is_installed(&s.tag) && s.published.as_str() > newest {
+                        let r = ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{} is available. Open Versions to install it.",
+                                    s.tag
+                                ))
+                                .color(WARN),
+                            )
+                            .sense(Sense::click()),
+                        );
+                        if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            acts.push(Act::Goto(Page::Versions));
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                let h = (ui.available_height() - 28.0).max(60.0);
+                egui::Frame::NONE
+                    .fill(PANEL)
+                    .inner_margin(14)
+                    .corner_radius(4)
+                    .show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(ui.available_width(), h));
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .max_height(h)
+                            .show(ui, |ui| {
+                                ui.label(notes);
+                            });
+                    });
+            });
+    }
+
+    fn page_versions(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        // Keep the dropdown selection valid and suggest a base to copy.
+        let visible_tags: Vec<String> = self
+            .visible_releases()
+            .iter()
+            .map(|r| r.tag.clone())
+            .collect();
+        if !visible_tags.contains(&self.install_pick) {
+            self.install_pick = visible_tags
+                .iter()
+                .find(|t| !self.is_installed(t))
+                .or(visible_tags.first())
+                .cloned()
+                .unwrap_or_default();
+        }
+        if self.last_target != self.install_pick {
+            self.last_target = self.install_pick.clone();
+            self.base_pick = self
+                .release(&self.install_pick)
+                .cloned()
+                .and_then(|r| self.suggest_base(&r));
+        }
+        if let Some(b) = self.base_pick.clone() {
+            if !self.is_installed(&b) {
+                self.base_pick = None;
+            }
+        }
+
+        egui::CentralPanel::default().frame(page_frame(18)).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Versions").size(26.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(!self.fetching, egui::Button::new("Refresh")).clicked() {
+                        acts.push(Act::Refresh);
+                    }
+                    ui.checkbox(&mut self.cfg.show_test_builds, "Show test builds");
+                });
+            });
+            let (status, warn) = self.rel_status.clone();
+            ui.label(RichText::new(status).color(if warn { WARN } else { MUTED }).size(12.5));
+            ui.add_space(6.0);
+
+            egui::Frame::NONE.fill(PANEL).inner_margin(16).corner_radius(4).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Install a version").size(16.0).strong());
+                let target = self.release(&self.install_pick).cloned();
+                let installed_already = target.as_ref().map(|r| self.is_installed(&r.tag)).unwrap_or(false);
+
+                let rows: Vec<(String, String)> = self
+                    .visible_releases()
+                    .iter()
+                    .map(|r| {
+                        let kind = if r.prerelease { "test" } else { "stable" };
+                        let mark = if self.is_installed(&r.tag) { "  (installed)" } else { "" };
+                        (r.tag.clone(), format!("{}   {kind}, {}{mark}", r.tag, fmt_date(&r.published)))
+                    })
+                    .collect();
+                let base_rows: Vec<(String, String)> = self
+                    .installed
+                    .iter()
+                    .filter(|i| i.meta.tag != self.install_pick)
+                    .map(|i| (i.meta.tag.clone(), format!("Copy {}", i.meta.tag)))
+                    .collect();
+
+                egui::Grid::new("install_grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
+                    ui.label("Version");
+                    let shown = rows.iter().find(|(t, _)| *t == self.install_pick).map(|(_, l)| l.clone()).unwrap_or_else(|| "No releases yet".into());
+                    egui::ComboBox::from_id_salt("install_target").width(440.0).height(360.0).selected_text(shown).show_ui(ui, |ui| {
+                        for (tag, label) in &rows {
+                            ui.selectable_value(&mut self.install_pick, tag.clone(), label);
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Start from");
+                    let shown = match &self.base_pick {
+                        Some(t) => format!("Copy {t}"),
+                        None => "Fresh download (full package)".into(),
+                    };
+                    egui::ComboBox::from_id_salt("install_base").width(440.0).selected_text(shown).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.base_pick, None, "Fresh download (full package)");
+                        for (tag, label) in &base_rows {
+                            ui.selectable_value(&mut self.base_pick, Some(tag.clone()), label);
+                        }
+                    });
+                    ui.end_row();
+                });
+
+                if let Some(rel) = &target {
+                    let base = self.base_pick.as_ref().and_then(|t| self.installed_by_tag(t));
+                    let explain = match (base, &rel.update) {
+                        (Some(b), Some(u)) => format!(
+                            "Copies {} ({}), downloads the update package ({}) and replaces the copied files with the files from {}. Your options.ini and controls.ini are kept.",
+                            b.meta.tag,
+                            fmt_size(dir_size(&b.root_dir)),
+                            fmt_size(u.size),
+                            rel.tag
+                        ),
+                        (Some(b), None) => format!(
+                            "Copies {}, then downloads the full package ({}) and replaces the copied files with the files from {} (this release has no small update package).",
+                            b.meta.tag,
+                            fmt_size(rel.full.size),
+                            rel.tag
+                        ),
+                        (None, _) => format!("Downloads the full package ({}).", fmt_size(rel.full.size)),
+                    };
+                    ui.label(muted(if installed_already { format!("{} is already installed.", rel.tag) } else { explain }));
+                }
+                ui.add_space(4.0);
+
+                match &self.job {
+                    None => {
+                        let can = target.is_some() && !installed_already;
+                        if color_button(ui, RichText::new("Install").strong(), GREEN, can, Vec2::new(120.0, 32.0)).clicked() {
+                            acts.push(Act::Install);
+                        }
+                    }
+                    Some(job) => {
+                        let (stage, done, total) = job.progress.lock().map(|p| p.clone()).unwrap_or_default();
+                        let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                        let detail = if total > 0 { format!("{stage} {}: {} of {}", job.tag, fmt_size(done), fmt_size(total)) } else { format!("{stage} {}…", job.tag) };
+                        ui.horizontal(|ui| {
+                            ui.add(egui::ProgressBar::new(frac).desired_width((ui.available_width() - 110.0).max(100.0)).fill(GREEN).text(detail));
+                            if button(ui, "Cancel").clicked() {
+                                acts.push(Act::CancelInstall);
+                            }
+                        });
+                    }
+                }
+            });
+
+            ui.add_space(14.0);
+            ui.label(RichText::new("Installed").size(16.0).strong());
+            if self.installed.is_empty() {
+                ui.label(muted("Nothing installed yet."));
+            }
+            let rows: Vec<(String, String, String, String)> = self
+                .installed
+                .iter()
+                .map(|i| {
+                    let name = self.release(&i.meta.tag).map(|r| r.name.clone()).unwrap_or_else(|| i.meta.name.clone());
+                    let from = if i.meta.copied_from.is_empty() { String::new() } else { format!("copied from {}", i.meta.copied_from) };
+                    (i.meta.tag.clone(), name, fmt_date(&i.meta.published), from)
+                })
+                .collect();
+            let selected = self.cfg.selected_version.clone();
+            let running_tag = self.running.as_ref().map(|r| r.tag.clone());
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for (tag, name, date, from) in rows {
+                    egui::Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(14, 10)).corner_radius(4).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&tag).strong().color(OK));
+                                    if tag == selected {
+                                        ui.label(muted("selected for Play"));
+                                    }
+                                });
+                                let mut line = name.clone();
+                                if !date.is_empty() {
+                                    line.push_str(&format!("   {date}"));
+                                }
+                                if !from.is_empty() {
+                                    line.push_str(&format!("   {from}"));
+                                }
+                                ui.label(muted(line));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let in_use = running_tag.as_deref() == Some(tag.as_str());
+                                if ui.add_enabled(!in_use, egui::Button::new("Uninstall")).clicked() {
+                                    acts.push(Act::Uninstall(tag.clone()));
+                                }
+                                if button(ui, "Release page").clicked() {
+                                    acts.push(Act::ReleasePage(tag.clone()));
+                                }
+                                if button(ui, "Open folder").clicked() {
+                                    acts.push(Act::OpenVersion(tag.clone()));
+                                }
+                                if ui.add_enabled(tag != selected, egui::Button::new("Use for Play")).clicked() {
+                                    acts.push(Act::UseVersion(tag.clone()));
+                                }
+                            });
+                        });
+                    });
+                }
+            });
+        });
+    }
+
+    fn page_settings(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        egui::CentralPanel::default().frame(page_frame(18)).show(ctx, |ui| {
+            ui.label(RichText::new("Settings").size(26.0).strong());
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                egui::Grid::new("settings_grid").num_columns(2).spacing([20.0, 14.0]).show(ui, |ui| {
+                    ui.label("Platform");
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(format!("{} build", platform_label())).color(OK));
+                        ui.label(muted(format!("GPU: {}", self.gpu.name)));
+                        ui.label(muted("Only releases matching this platform and GPU are shown."));
+                    });
+                    ui.end_row();
+
+                    ui.label("Game");
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut self.cfg.game_path).desired_width(480.0));
+                            if button(ui, "Folder…").clicked() {
+                                acts.push(Act::Browse(PickTarget::GameDir));
+                            }
+                            if button(ui, "File…").clicked() {
+                                acts.push(Act::Browse(PickTarget::GameFile));
+                            }
+                        });
+                        let path = self.cfg.game_path.trim();
+                        if path.is_empty() {
+                            ui.label(muted(format!("Choose the folder that contains {GAME_EXE_NAME}.")));
+                        } else if let Some(exe) = resolve_game(path) {
+                            ui.label(RichText::new(format!("Found {}", exe.display())).color(OK).size(12.5));
+                        } else {
+                            ui.label(RichText::new(format!("{GAME_EXE_NAME} is not in this folder.")).color(WARN).size(12.5));
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(if cfg!(windows) { "Compatibility" } else { "Proton version" });
+                    ui.vertical(|ui| {
+                        if cfg!(windows) {
+                            ui.label(RichText::new("Not used on Windows").color(MUTED));
+                            ui.label(muted("Windows builds use the native launcher and GPU-specific package."));
+                        } else {
+                        let current = self.cfg.proton_path.trim().to_string();
+                        let detected = self.protons.iter().find(|p| p.path.to_string_lossy() == current).cloned();
+                        let shown = if self.proton_custom {
+                            "Custom folder…".to_string()
+                        } else if let Some(d) = &detected {
+                            d.name.clone()
+                        } else {
+                            "Automatic (recommended)".to_string()
+                        };
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("proton_pick").width(360.0).height(320.0).selected_text(shown).show_ui(ui, |ui| {
+                                if ui.selectable_label(!self.proton_custom && current.is_empty(), "Automatic (recommended)").clicked() {
+                                    self.cfg.proton_path.clear();
+                                    self.proton_custom = false;
+                                }
+                                for p in &self.protons {
+                                    let label = if p.recommended { format!("{}  (recommended)", p.name) } else { p.name.clone() };
+                                    let sel = !self.proton_custom && current == p.path.to_string_lossy();
+                                    if ui.selectable_label(sel, label).clicked() {
+                                        self.cfg.proton_path = p.path.to_string_lossy().into_owned();
+                                        self.proton_custom = false;
+                                    }
+                                }
+                                if ui.selectable_label(self.proton_custom, "Custom folder…").clicked() {
+                                    self.proton_custom = true;
+                                }
+                            });
+                            if button(ui, "Rescan").clicked() {
+                                acts.push(Act::Rescan);
+                            }
+                        });
+                        if self.proton_custom {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut self.cfg.proton_path).hint_text("Folder that contains the “proton” file").desired_width(360.0));
+                                if button(ui, "Folder…").clicked() {
+                                    acts.push(Act::Browse(PickTarget::Proton));
+                                }
+                            });
+                            let p = self.cfg.proton_path.trim();
+                            if p.is_empty() {
+                                ui.label(muted("Empty means Automatic."));
+                            } else if PathBuf::from(p).join("proton").is_file() {
+                                ui.label(RichText::new("Found a proton file in this folder.").color(OK).size(12.5));
+                            } else {
+                                ui.label(RichText::new("There is no “proton” file in this folder.").color(WARN).size(12.5));
+                            }
+                        } else if let Some(d) = &detected {
+                            if d.recommended {
+                                ui.label(muted(d.path.display().to_string()));
+                            } else {
+                                ui.label(RichText::new("larp recommends Proton Experimental or GE-Proton 11-16 and later. Other versions can crash on some shaders.").color(WARN).size(12.5));
+                            }
+                        } else if self.protons.is_empty() {
+                            ui.label(muted("No Proton found in your Steam folders. Install Proton Experimental in Steam or a GE-Proton build, then press Rescan."));
+                        } else {
+                            ui.label(muted("larp picks Proton Experimental or GE-Proton 11-16 and later on its own."));
+                        }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Environment");
+                    ui.vertical(|ui| {
+                        ui.add(egui::TextEdit::multiline(&mut self.cfg.extra_env).font(TextStyle::Monospace).desired_rows(4).desired_width(560.0));
+                        ui.label(muted("One KEY=value per line, passed to larp. Example: LARP_SKIP_INTRO=1"));
+                    });
+                    ui.end_row();
+
+                    if cfg!(windows) {
+                        ui.label("MFG Unlocker");
+                        ui.vertical(|ui| {
+                            ui.checkbox(&mut self.cfg.mfg_enabled, "Enable MFG Unlocker");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut self.cfg.mfg_dll_path).desired_width(390.0).hint_text("Path to MFGUnlocker.dll or winmm.dll"));
+                                if button(ui, "Choose DLL…").clicked() {
+                                    acts.push(Act::Browse(PickTarget::MfgFile));
+                                }
+                                if button(ui, "Install").clicked() {
+                                    acts.push(Act::InstallMfg);
+                                }
+                            });
+                            ui.label(muted("Copies your DLL to the selected version's Larp\\mfg folder and enables LARP_MFG_UNLOCKER=1."));
+                        });
+                        ui.end_row();
+                    }
+
+                    ui.label("Releases from");
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut self.cfg.repo).desired_width(300.0));
+                            if button(ui, "Reset").clicked() {
+                                self.cfg.repo = DEFAULT_REPO.to_string();
+                            }
+                        });
+                        ui.label(muted("GitHub owner/repository. Press Refresh on the Versions page after changing it."));
+                    });
+                    ui.end_row();
+
+                    ui.label("");
+                    ui.checkbox(&mut self.cfg.minimize_on_play, "Minimize the launcher while the game runs");
+                    ui.end_row();
+
+                    ui.label("Proton setup");
+                    ui.vertical(|ui| {
+                        let idle = self.running.is_none();
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add_enabled(idle, egui::Button::new("Run setup")).clicked() {
+                                acts.push(Act::RunSetup(false));
+                            }
+                            if ui.add_enabled(idle, egui::Button::new("Check setup")).clicked() {
+                                acts.push(Act::RunSetup(true));
+                            }
+                            if button(ui, "Saves and prefix folder").clicked() {
+                                acts.push(Act::OpenDataDir);
+                            }
+                            if button(ui, "Versions folder").clicked() {
+                                acts.push(Act::OpenVersionsDir);
+                            }
+                        });
+                        ui.label(muted("Run setup once before the first launch. It creates the Proton prefix and installs d3dcompiler_47 (needs winetricks)."));
+                    });
+                    ui.end_row();
+                });
+            });
+        });
+    }
+
+    fn page_guides(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        egui::CentralPanel::default().frame(page_frame(18)).show(ctx, |ui| {
+            ui.label(RichText::new("Guides").size(26.0).strong());
+            ui.label(muted("Common Windows frame-generation setups for Streamline, MFG Unlocker and OptiScaler."));
+            ui.add_space(8.0);
+            if !cfg!(windows) {
+                ui.label(RichText::new("These guides apply to the Windows LARP build.").color(WARN));
+            }
+            ui.label(muted("The launcher does not download or bundle third-party DLLs. Use official project releases and keep your own copies."));
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                guide_card(ui, "Streamline — smoother DLSS frame generation", "NVIDIA RTX cards", |ui| {
+                    ui.label("1. Download Streamline and open its bin\\x64 folder.");
+                    ui.label("2. Create Larp\\bin\\streamline and copy the runtime DLLs there:");
+                    ui.label(muted("sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll, nvngx_dlssg.dll"));
+                    ui.label("3. Add this to Larp\\user.ps1 (copy user.example.ps1 first):");
+                    ui.code("$env:LARP_FG_BACKEND = 'streamline'\n$env:LARP_STREAMLINE_DIR = (Join-Path $PSScriptRoot 'bin\\streamline')");
+                    if button(ui, "Open Streamline releases").clicked() {
+                        acts.push(Act::OpenUrl("https://github.com/NVIDIA-RTX/Streamline/releases".into()));
+                    }
+                });
+                guide_card(ui, "MFG Unlocker — multi-frame generation", "RTX 20/30: usually with OptiScaler; RTX 40/50: check native support first", |ui| {
+                    ui.label("Use your own MFG Unlocker files. Put winmm.dll or MFGUnlocker.dll in Larp\\mfg, or follow the tool's documented install location.");
+                    ui.label("For an explicit opt-in, add:");
+                    ui.code("$env:LARP_MFG_UNLOCKER = '1'");
+                    ui.label(RichText::new("On RTX 20/30, an external unlocker can interfere with DLSS upscaling. If unstable, disable it and test again.").color(WARN));
+                    ui.label(muted("RTX 40/50 may support native MFG; enable the game's F10 frame-generation option and restart."));
+                    if button(ui, "Open LARP environment docs").clicked() {
+                        acts.push(Act::OpenUrl("https://github.com/larpcity/larp/blob/main/docs/environment-variables.md".into()));
+                    }
+                });
+                guide_card(ui, "OptiScaler / OptiFiner — upscaler and frame-generation bridge", "Supported NVIDIA RTX setups", |ui| {
+                    ui.label("Install the tool beside the LARP/game executable using its own documentation. Do not mix DLLs from different releases.");
+                    ui.label("For RTX 20/30 multi-frame generation, the usual combination is OptiScaler + Streamline + MFG Unlocker.");
+                    ui.label("Keep personal settings in Larp\\user.ps1 or user.env so launcher updates do not overwrite them.");
+                    ui.code("$env:LARP_FG_BACKEND = 'streamline'\n$env:LARP_MFG_UNLOCKER = '1'");
+                    ui.label(RichText::new("If DLSS disappears or the game crashes, remove the newest DLL and test one component at a time.").color(WARN));
+                });
+                guide_card(ui, "Quick diagnosis", "Use Logs after each change", |ui| {
+                    ui.label("1. Change one tool or environment variable at a time.");
+                    ui.label("2. Restart LARP after changing DLLs or user.ps1.");
+                    ui.label("3. Check Logs for Streamline, DLSS-G, NGX, MFG, and missing-DLL messages.");
+                    ui.label("4. When asking for help, include GPU model, driver, Windows version, multiplier, and relevant log lines.");
+                });
+            });
+        });
+    }
+
+    fn page_logs(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        egui::CentralPanel::default()
+            .frame(page_frame(24))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Logs").size(26.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if button(ui, "Open play.log").clicked() {
+                            acts.push(Act::OpenPlayLog);
+                        }
+                        if button(ui, "Clear").clicked() {
+                            acts.push(Act::ClearLog);
+                        }
+                        if button(ui, "Copy all").clicked() {
+                            acts.push(Act::CopyLog);
+                        }
+                    });
+                });
+                let h = (ui.available_height() - 24.0).max(60.0);
+                egui::Frame::NONE
+                    .fill(PANEL)
+                    .inner_margin(12)
+                    .corner_radius(4)
+                    .show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(ui.available_width(), h));
+                        egui::ScrollArea::both()
+                            .auto_shrink([false, false])
+                            .max_height(h)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(self.log.as_str()).monospace().size(12.5),
+                                    )
+                                    .selectable(true),
+                                );
+                            });
+                    });
+            });
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.dialog.take() else { return };
+        let (title, text, buttons): (String, String, Vec<(&str, Option<Color32>, u8)>) = match &d {
+            Dialog::Alert(t, x) => (t.clone(), x.clone(), vec![("OK", None, 0)]),
+            Dialog::ConfirmStop => ("Stop the game".into(), "Stop the game now? Progress since your last save is lost.".into(), vec![("Stop game", Some(RED), 1), ("Keep playing", None, 0)]),
+            Dialog::ConfirmUninstall(t) => (
+                format!("Uninstall {t}"),
+                "Saves, settings and the Proton prefix are shared by all versions and stay where they are.".into(),
+                vec![("Uninstall", Some(RED), 1), ("Cancel", None, 0)],
+            ),
+            Dialog::SetupFirst => (
+                "Proton setup has not been run".into(),
+                "Without it ray tracing stays off and the world can render black. Run setup now?".into(),
+                vec![("Run setup", Some(GREEN), 1), ("Play anyway", None, 2), ("Cancel", None, 0)],
+            ),
+            Dialog::ConfirmQuit(x) => ("Quit launcher".into(), x.clone(), vec![("Quit", Some(RED), 1), ("Stay", None, 0)]),
+        };
+        let mut choice: Option<u8> = None;
+        let resp = egui::Modal::new(egui::Id::new("dialog")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(RichText::new(title).size(18.0).strong());
+            ui.add_space(4.0);
+            ui.label(text);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                for (label, fill, id) in &buttons {
+                    let clicked = match fill {
+                        Some(f) => {
+                            color_button(ui, RichText::new(*label), *f, true, Vec2::ZERO).clicked()
+                        }
+                        None => button(ui, label).clicked(),
+                    };
+                    if clicked {
+                        choice = Some(*id);
+                    }
+                }
+            });
+        });
+        if choice.is_none() && resp.should_close() {
+            choice = Some(0);
+        }
+        match (choice, d) {
+            (None, d) => self.dialog = Some(d),
+            (Some(1), Dialog::ConfirmStop) => self.stop_process(),
+            (Some(1), Dialog::ConfirmUninstall(t)) => {
+                if let Some(i) = self.installed_by_tag(&t).cloned() {
+                    match std::fs::remove_dir_all(&i.dir) {
+                        Ok(()) => self.log_line(&format!("[launcher] Uninstalled {t}.\n")),
+                        Err(e) => self.alert("Uninstall failed", e.to_string()),
+                    }
+                    self.refresh_installed();
+                }
+            }
+            (Some(1), Dialog::SetupFirst) => self.run_setup(false),
+            (Some(2), Dialog::SetupFirst) => self.launch_game(),
+            (Some(1), Dialog::ConfirmQuit(_)) => {
+                self.allow_close = true;
+                if let Some(j) = &self.job {
+                    j.cancel.store(true, Ordering::Relaxed);
+                }
+                self.save();
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(m) = self.rx.try_recv() {
+            self.handle(m);
+        }
+        if self.umu_checked.elapsed() > Duration::from_secs(2) {
+            self.umu_checked = Instant::now();
+            self.umu_found = cfg!(windows) || command_exists("umu-run", &build_env(&self.cfg).0);
+        }
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            let mut reasons = Vec::new();
+            if self.job.is_some() {
+                reasons.push("A version is still installing and will be cancelled.");
+            }
+            if let Some(r) = &self.running {
+                reasons.push(if r.kind == Kind::Play {
+                    "The game keeps running after the launcher closes."
+                } else {
+                    "Proton setup keeps running after the launcher closes."
+                });
+            }
+            if !reasons.is_empty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.dialog = Some(Dialog::ConfirmQuit(reasons.join(" ")));
+            }
+        }
+
+        let mut acts: Vec<Act> = Vec::new();
+        self.sidebar(ctx, &mut acts);
+        match self.page {
+            Page::Play => self.page_play(ctx, &mut acts),
+            Page::Versions => self.page_versions(ctx, &mut acts),
+            Page::Settings => self.page_settings(ctx, &mut acts),
+            Page::Guides => self.page_guides(ctx, &mut acts),
+            Page::Logs => self.page_logs(ctx, &mut acts),
+        }
+        self.dialogs(ctx);
+        for a in acts {
+            self.apply(a);
+        }
+        self.save();
+        if self.job.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1100.0, 680.0])
+            .with_min_inner_size([1000.0, 580.0])
+            .with_title("LARP Launcher")
+            .with_app_id("larp-launcher"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "LARP Launcher",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+    )
+}

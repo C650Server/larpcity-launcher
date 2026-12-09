@@ -1,0 +1,1517 @@
+//! Everything that is not UI: config, GitHub releases, installing versions
+//! (fresh or copy-and-update), Proton detection and environment handling.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_REPO: &str = "larpcity/larp";
+pub const GAME_EXE_NAME: &str = "game_scarlett_master.exe";
+
+#[derive(Clone, Debug, Default)]
+pub struct GpuInfo {
+    pub name: String,
+    pub vendor: String,
+}
+
+pub fn platform_label() -> &'static str {
+    if cfg!(windows) {
+        "Windows"
+    } else {
+        "Linux"
+    }
+}
+
+pub fn runtime_dir_name() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+pub fn run_script_name() -> &'static str {
+    if cfg!(windows) {
+        "run.bat"
+    } else {
+        "run.sh"
+    }
+}
+
+pub fn setup_script_name() -> &'static str {
+    if cfg!(windows) {
+        "setup.bat"
+    } else {
+        "setup.sh"
+    }
+}
+
+pub fn detect_gpu() -> GpuInfo {
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join '; '"])
+            .output();
+        let name = output
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .replace('\r', "")
+                    .replace('\n', "; ")
+            })
+            .unwrap_or_default();
+        let lower = name.to_ascii_lowercase();
+        let vendor = if lower.contains("nvidia") {
+            "nvidia"
+        } else if lower.contains("amd") || lower.contains("radeon") {
+            "amd"
+        } else if lower.contains("intel") {
+            "intel"
+        } else {
+            "generic"
+        };
+        return GpuInfo {
+            name: if name.is_empty() {
+                "Unknown GPU".into()
+            } else {
+                name
+            },
+            vendor: vendor.into(),
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        let output = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "lspci 2>/dev/null | grep -Ei 'vga|3d|display' | head -1",
+            ])
+            .output();
+        let name = output
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let lower = name.to_ascii_lowercase();
+        let vendor = if lower.contains("nvidia") {
+            "nvidia"
+        } else if lower.contains("amd") || lower.contains("radeon") {
+            "amd"
+        } else if lower.contains("intel") {
+            "intel"
+        } else {
+            "generic"
+        };
+        GpuInfo {
+            name: if name.is_empty() {
+                "Unknown GPU".into()
+            } else {
+                name
+            },
+            vendor: vendor.into(),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ paths
+
+pub fn home() -> PathBuf {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn xdg(var: &str, fallback: &[&str]) -> PathBuf {
+    match std::env::var_os(var) {
+        Some(v) if !v.is_empty() && Path::new(&v).is_absolute() => PathBuf::from(v),
+        _ => fallback.iter().fold(home(), |p, s| p.join(s)),
+    }
+}
+
+pub fn config_home() -> PathBuf {
+    xdg("XDG_CONFIG_HOME", &[".config"])
+}
+pub fn data_home() -> PathBuf {
+    xdg("XDG_DATA_HOME", &[".local", "share"])
+}
+pub fn config_file() -> PathBuf {
+    config_home().join("larp-launcher").join("config.json")
+}
+pub fn versions_dir() -> PathBuf {
+    data_home().join("larp-launcher").join("versions")
+}
+pub fn cache_dir() -> PathBuf {
+    xdg("XDG_CACHE_HOME", &[".cache"]).join("larp-launcher")
+}
+pub fn releases_cache() -> PathBuf {
+    cache_dir().join("releases.json")
+}
+pub fn run_log() -> PathBuf {
+    cache_dir().join("last-run.log")
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn write_json<T: Serialize>(path: &Path, data: &T) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!("{name}.tmp"));
+    fs::write(
+        &tmp,
+        serde_json::to_vec_pretty(data).map_err(io::Error::other)?,
+    )?;
+    fs::rename(&tmp, path)
+}
+
+// ------------------------------------------------------------------ config
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    pub repo: String,
+    pub game_path: String,
+    pub console: String,
+    /// Empty means "automatic": larp picks Proton itself.
+    pub proton_path: String,
+    pub extra_env: String,
+    pub show_test_builds: bool,
+    pub selected_version: String,
+    pub minimize_on_play: bool,
+    pub mfg_enabled: bool,
+    pub mfg_dll_path: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            repo: DEFAULT_REPO.into(),
+            game_path: String::new(),
+            console: "series-x".into(),
+            proton_path: String::new(),
+            extra_env: String::new(),
+            show_test_builds: false,
+            selected_version: String::new(),
+            minimize_on_play: false,
+            mfg_enabled: false,
+            mfg_dll_path: String::new(),
+        }
+    }
+}
+
+pub fn load_config() -> Config {
+    let mut cfg: Config = fs::read_to_string(config_file())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if cfg.console != "series-s" {
+        cfg.console = "series-x".into();
+    }
+    if cfg.repo.trim().is_empty() {
+        cfg.repo = DEFAULT_REPO.into();
+    }
+    if cfg!(windows) {
+        cfg.proton_path.clear();
+    }
+    cfg
+}
+
+pub fn save_config(cfg: &Config) -> io::Result<()> {
+    write_json(&config_file(), cfg)
+}
+
+// ------------------------------------------------------------------ formatting
+
+pub fn fmt_size(n: u64) -> String {
+    const KB: u64 = 1 << 10;
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
+    if n >= GB {
+        format!("{:.1} GB", n as f64 / GB as f64)
+    } else if n >= MB {
+        format!("{:.0} MB", n as f64 / MB as f64)
+    } else if n >= KB {
+        format!("{:.0} KB", n as f64 / KB as f64)
+    } else {
+        format!("{n} B")
+    }
+}
+
+/// "2026-12-07T17:31:00Z" -> "07 Dec 2026"
+pub fn fmt_date(iso: &str) -> String {
+    const M: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let b = iso.as_bytes();
+    if b.len() >= 10 && b[4] == b'-' && b[7] == b'-' {
+        if let Ok(m) = iso[5..7].parse::<usize>() {
+            if (1..=12).contains(&m) {
+                return format!("{} {} {}", &iso[8..10], M[m - 1], &iso[0..4]);
+            }
+        }
+    }
+    iso.chars().take(10).collect()
+}
+
+pub fn safe_dir_name(tag: &str) -> String {
+    let s: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let s = s.trim_start_matches('.').to_string();
+    if s.is_empty() {
+        "version".into()
+    } else {
+        s
+    }
+}
+
+// ------------------------------------------------------------------ releases
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct Asset {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct Release {
+    pub tag: String,
+    pub name: String,
+    pub prerelease: bool,
+    pub published: String,
+    pub body: String,
+    pub url: String,
+    pub full: Asset,
+    /// The small "update over an existing folder" zip, when the release has one.
+    pub update: Option<Asset>,
+}
+
+fn parse_asset(a: &serde_json::Value) -> Asset {
+    let digest = a["digest"].as_str().unwrap_or("").to_ascii_lowercase();
+    Asset {
+        name: a["name"].as_str().unwrap_or("").to_string(),
+        url: a["browser_download_url"].as_str().unwrap_or("").to_string(),
+        size: a["size"].as_u64().unwrap_or(0),
+        sha256: digest.strip_prefix("sha256:").unwrap_or("").to_string(),
+    }
+}
+
+fn parse_release(r: &serde_json::Value) -> Option<Release> {
+    if r["draft"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    let tag = r["tag_name"].as_str()?.to_string();
+    let mut full = None;
+    let mut update = None;
+    let gpu = detect_gpu().vendor;
+    for a in r["assets"].as_array().map(|v| v.as_slice()).unwrap_or(&[]) {
+        let name = a["name"].as_str().unwrap_or("").to_ascii_lowercase();
+        let platform_match = if cfg!(windows) {
+            name.contains("windows") || name.contains("win32") || name.contains("-win")
+        } else {
+            name.contains("linux")
+        };
+        if !platform_match {
+            continue;
+        }
+        let generic = !name.contains("nvidia")
+            && !name.contains("amd")
+            && !name.contains("radeon")
+            && !name.contains("intel");
+        let gpu_match = generic || name.contains(&gpu) || (gpu == "amd" && name.contains("radeon"));
+        if !gpu_match {
+            continue;
+        }
+        let asset = parse_asset(a);
+        if asset.url.is_empty() {
+            continue;
+        }
+        if name.ends_with("-full.zip") && full.is_none() {
+            full = Some(asset);
+        } else if name.ends_with("-update.zip") && update.is_none() {
+            update = Some(asset);
+        }
+    }
+    let name = r["name"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| tag.clone());
+    Some(Release {
+        full: full?,
+        update,
+        name,
+        tag,
+        prerelease: r["prerelease"].as_bool().unwrap_or(false),
+        published: r["published_at"]
+            .as_str()
+            .or(r["created_at"].as_str())
+            .unwrap_or("")
+            .to_string(),
+        body: r["body"].as_str().unwrap_or("").to_string(),
+        url: r["html_url"].as_str().unwrap_or("").to_string(),
+    })
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(60))
+        .user_agent(&format!("larp-launcher/{APP_VERSION}"))
+        .build()
+}
+
+fn http_error(e: ureq::Error, what: &str) -> String {
+    match e {
+        ureq::Error::Status(code, resp) => {
+            if code == 403 || code == 429 {
+                let reset = resp
+                    .header("X-RateLimit-Reset")
+                    .and_then(|v| v.parse::<u64>().ok());
+                let wait = reset
+                    .map(|r| {
+                        format!(
+                            " Try again in about {} minutes.",
+                            r.saturating_sub(now_secs()) / 60 + 1
+                        )
+                    })
+                    .unwrap_or_default();
+                format!("GitHub's hourly request limit was reached.{wait} Set GITHUB_TOKEN to raise the limit.")
+            } else if code == 404 {
+                format!("{what} was not found on GitHub.")
+            } else {
+                format!("GitHub answered with HTTP {code}.")
+            }
+        }
+        ureq::Error::Transport(t) => format!("Could not reach GitHub ({t})."),
+    }
+}
+
+pub fn fetch_releases(repo: &str) -> Result<Vec<Release>, String> {
+    let valid = repo.split('/').count() == 2
+        && repo.split('/').all(|p| {
+            !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+        });
+    if !valid {
+        return Err(format!("“{repo}” is not a GitHub owner/repository name."));
+    }
+    let agent = agent();
+    let mut raw: Vec<serde_json::Value> = Vec::new();
+    for page in 1..=10 {
+        let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100&page={page}");
+        let mut req = agent
+            .get(&url)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28");
+        if let Ok(t) = std::env::var("GITHUB_TOKEN") {
+            if !t.trim().is_empty() {
+                req = req.set("Authorization", &format!("Bearer {}", t.trim()));
+            }
+        }
+        let resp = req
+            .call()
+            .map_err(|e| http_error(e, &format!("Repository {repo}")))?;
+        let data: serde_json::Value = resp
+            .into_json()
+            .map_err(|e| format!("Could not read the release list ({e})."))?;
+        let arr = data.as_array().ok_or("GitHub sent an unexpected answer.")?;
+        raw.extend(arr.iter().cloned());
+        if arr.len() < 100 {
+            break;
+        }
+    }
+    let mut rels: Vec<Release> = raw.iter().filter_map(parse_release).collect();
+    rels.sort_by(|a, b| b.published.cmp(&a.published));
+    Ok(rels)
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ReleaseCache {
+    pub repo: String,
+    pub fetched: u64,
+    pub releases: Vec<Release>,
+}
+
+// ------------------------------------------------------------------ installed versions
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct VersionMeta {
+    pub tag: String,
+    pub name: String,
+    pub prerelease: bool,
+    pub published: String,
+    pub body: String,
+    pub url: String,
+    /// Folder inside the version directory that holds linux/run.sh.
+    pub root: String,
+    /// Tag of the version this one was copied from, if any.
+    pub copied_from: String,
+    /// Name of the zip that was applied.
+    pub package: String,
+}
+
+#[derive(Clone)]
+pub struct Installed {
+    pub meta: VersionMeta,
+    pub dir: PathBuf,
+    pub root_dir: PathBuf,
+}
+
+pub fn installed_versions() -> Vec<Installed> {
+    let mut found = Vec::new();
+    let Ok(rd) = fs::read_dir(versions_dir()) else {
+        return found;
+    };
+    for e in rd.flatten() {
+        let dir = e.path();
+        let fname = e.file_name().to_string_lossy().into_owned();
+        if fname.starts_with('.') || !dir.is_dir() {
+            continue;
+        }
+        let mut meta: VersionMeta = fs::read_to_string(dir.join("version.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if meta.root.is_empty() {
+            meta.root = "Larp".into();
+        }
+        let root_dir = dir.join(&meta.root);
+        if !root_dir
+            .join(runtime_dir_name())
+            .join(run_script_name())
+            .is_file()
+        {
+            continue;
+        }
+        if meta.tag.is_empty() {
+            meta.tag = fname;
+        }
+        found.push(Installed {
+            meta,
+            dir,
+            root_dir,
+        });
+    }
+    found.sort_by(|a, b| {
+        b.meta
+            .published
+            .cmp(&a.meta.published)
+            .then(b.meta.tag.cmp(&a.meta.tag))
+    });
+    found
+}
+
+pub fn cleanup_partials() {
+    let Ok(rd) = fs::read_dir(versions_dir()) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".zip.part") && name.starts_with('.') {
+            let _ = fs::remove_file(e.path());
+        } else if name.ends_with(".staging") && name.starts_with('.') {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+// ------------------------------------------------------------------ installing
+
+pub enum InstallError {
+    Cancelled,
+    Failed(String),
+}
+
+impl From<io::Error> for InstallError {
+    fn from(e: io::Error) -> Self {
+        InstallError::Failed(format!("File error: {e}"))
+    }
+}
+
+impl From<String> for InstallError {
+    fn from(s: String) -> Self {
+        InstallError::Failed(s)
+    }
+}
+
+impl From<&str> for InstallError {
+    fn from(s: &str) -> Self {
+        InstallError::Failed(s.to_string())
+    }
+}
+
+pub type Progress<'a> = &'a dyn Fn(&str, u64, u64);
+
+pub fn free_space(p: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let _ = p;
+        return None;
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+            return None;
+        }
+        Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
+    }
+}
+
+pub fn dir_size(p: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(p) else { return 0 };
+    rd.flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), InstallError> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(InstallError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn copy_tree(
+    src: &Path,
+    dst: &Path,
+    done: &mut u64,
+    total: u64,
+    progress: Progress,
+    cancel: &AtomicBool,
+) -> Result<(), InstallError> {
+    fs::create_dir_all(dst)?;
+    for e in fs::read_dir(src)? {
+        let e = e?;
+        check_cancel(cancel)?;
+        let to = dst.join(e.file_name());
+        let ft = e.file_type()?;
+        if ft.is_symlink() {
+            #[cfg(windows)]
+            {
+                fs::copy(e.path(), &to)?;
+            }
+            #[cfg(not(windows))]
+            std::os::unix::fs::symlink(fs::read_link(e.path())?, &to)?;
+        } else if ft.is_dir() {
+            copy_tree(&e.path(), &to, done, total, progress, cancel)?;
+        } else if ft.is_file() {
+            fs::copy(e.path(), &to)?;
+            *done += e.metadata().map(|m| m.len()).unwrap_or(0);
+            progress("Copying files", *done, total);
+        }
+    }
+    Ok(())
+}
+
+fn download(
+    asset: &Asset,
+    dest: &Path,
+    progress: Progress,
+    cancel: &AtomicBool,
+) -> Result<(), InstallError> {
+    let resp = agent()
+        .get(&asset.url)
+        .set("Accept", "application/octet-stream")
+        .call()
+        .map_err(|e| {
+            InstallError::Failed(match e {
+                ureq::Error::Status(c, _) => format!("Download failed: HTTP {c}."),
+                ureq::Error::Transport(t) => format!("Download failed: {t}."),
+            })
+        })?;
+    let total = resp
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(asset.size);
+    let mut reader = resp.into_reader();
+    let mut file = File::create(dest)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut done = 0u64;
+    loop {
+        check_cancel(cancel)?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| InstallError::Failed(format!("Download failed: {e}.")))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+        done += n as u64;
+        progress("Downloading", done, total);
+    }
+    file.flush()?;
+    if total > 0 && done != total {
+        return Err("The download stopped early. Try again.".into());
+    }
+    if !asset.sha256.is_empty() && format!("{:x}", hasher.finalize()) != asset.sha256 {
+        return Err("The downloaded file does not match GitHub's checksum. Try again.".into());
+    }
+    Ok(())
+}
+
+/// Unpacks `zip_path` into `dest_root`, replacing files that already exist there.
+/// Returns the paths (relative to the root) that the zip provided.
+fn extract_overlay(
+    zip_path: &Path,
+    dest_root: &Path,
+    overlaying: bool,
+    progress: Progress,
+    cancel: &AtomicBool,
+) -> Result<BTreeSet<PathBuf>, InstallError> {
+    let mut zip = zip::ZipArchive::new(File::open(zip_path)?)
+        .map_err(|_| "The downloaded file is not a valid zip archive.")?;
+    let mut prefix: Option<PathBuf> = None;
+    for i in 0..zip.len() {
+        let f = zip.by_index_raw(i).map_err(|e| e.to_string())?;
+        if let Some(p) = f.enclosed_name() {
+            let marker = format!("{}/{}", runtime_dir_name(), run_script_name());
+            if p.to_string_lossy().replace('\\', "/").ends_with(&marker) {
+                prefix = p.parent().and_then(|x| x.parent()).map(|x| x.to_path_buf());
+                break;
+            }
+        }
+    }
+    let prefix =
+        prefix.ok_or_else(|| format!("This release has no {} build files.", platform_label()))?;
+
+    let mut total = 0u64;
+    for i in 0..zip.len() {
+        let f = zip.by_index_raw(i).map_err(|e| e.to_string())?;
+        if f.enclosed_name()
+            .map(|p| p.starts_with(&prefix))
+            .unwrap_or(false)
+        {
+            total += f.size();
+        }
+    }
+    let parent = dest_root.parent().unwrap_or(dest_root);
+    if let Some(free) = free_space(parent) {
+        if total > free {
+            return Err(format!(
+                "Not enough disk space to unpack: needs {}, {} free.",
+                fmt_size(total),
+                fmt_size(free)
+            )
+            .into());
+        }
+    }
+
+    let mut written = BTreeSet::new();
+    let mut done = 0u64;
+    for i in 0..zip.len() {
+        check_cancel(cancel)?;
+        let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
+        let Some(p) = f.enclosed_name() else {
+            return Err(format!("The archive has an unsafe path: {}", f.name()).into());
+        };
+        let Ok(rel) = p.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() || f.is_symlink() {
+            continue;
+        }
+        let rel = rel.to_path_buf();
+        let target = dest_root.join(&rel);
+        if f.is_dir() {
+            fs::create_dir_all(&target)?;
+            continue;
+        }
+        // Keep the user's own settings (options.ini, controls.ini) when updating a copy.
+        let at_root = rel
+            .parent()
+            .map(|x| x.as_os_str().is_empty())
+            .unwrap_or(true);
+        let is_ini = rel
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("ini"))
+            .unwrap_or(false);
+        if overlaying && at_root && is_ini && target.exists() {
+            written.insert(rel);
+            continue;
+        }
+        if let Some(dir) = target.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        if target.is_dir() {
+            fs::remove_dir_all(&target)?;
+        } else if target.symlink_metadata().is_ok() {
+            fs::remove_file(&target)?;
+        }
+        #[cfg(not(windows))]
+        let mode = f.unix_mode().unwrap_or(0);
+        let mut out = File::create(&target)?;
+        io::copy(&mut f, &mut out)?;
+        drop(out);
+        #[cfg(not(windows))]
+        {
+            let exec = rel.extension().map(|e| e == "sh").unwrap_or(false) || mode & 0o111 != 0;
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                &target,
+                fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }),
+            )?;
+        }
+        done += f.size();
+        written.insert(rel);
+        progress("Replacing files", done, total);
+    }
+    Ok(written)
+}
+
+/// After overlaying a package on a copied folder: delete files the new package
+/// no longer ships from the folders it fully owns (shader-replace, linux, docs...).
+/// The folder root and bin/ are never pruned, so the user's own files and
+/// anything the small update zip does not carry stay.
+fn prune_stale(root: &Path, written: &BTreeSet<PathBuf>) -> io::Result<()> {
+    let mut owned: HashSet<PathBuf> = HashSet::new();
+    for w in written {
+        let mut cur = w.parent();
+        while let Some(d) = cur {
+            if d.as_os_str().is_empty() {
+                break;
+            }
+            if d != Path::new("bin") {
+                owned.insert(d.to_path_buf());
+            }
+            cur = d.parent();
+        }
+    }
+    let is_owned = |dir: &Path| dir.ancestors().any(|a| owned.contains(a));
+    fn walk(
+        root: &Path,
+        rel: &Path,
+        written: &BTreeSet<PathBuf>,
+        is_owned: &dyn Fn(&Path) -> bool,
+    ) -> io::Result<()> {
+        for e in fs::read_dir(root.join(rel))? {
+            let e = e?;
+            let child = rel.join(e.file_name());
+            let ft = e.file_type()?;
+            if ft.is_dir() {
+                walk(root, &child, written, is_owned)?;
+                if is_owned(&child) && fs::read_dir(e.path())?.next().is_none() {
+                    fs::remove_dir(e.path())?;
+                }
+            } else if is_owned(rel) && !written.contains(&child) {
+                fs::remove_file(e.path())?;
+            }
+        }
+        Ok(())
+    }
+    walk(root, Path::new(""), written, &is_owned)
+}
+
+/// Installs `rel`. With `base`, that installed version is copied first and the
+/// release's (small) update zip is applied over the copy; without it the full zip is unpacked.
+pub fn install(
+    rel: &Release,
+    base: Option<&Installed>,
+    progress: Progress,
+    cancel: &AtomicBool,
+) -> Result<(), InstallError> {
+    let vdir = versions_dir();
+    fs::create_dir_all(&vdir)?;
+    let name = safe_dir_name(&rel.tag);
+    let final_dir = vdir.join(&name);
+    if final_dir.exists() {
+        return Err(format!("{} is already installed.", rel.tag).into());
+    }
+    let staging = vdir.join(format!(".{name}.staging"));
+    let part = vdir.join(format!(".{name}.zip.part"));
+    let _ = fs::remove_dir_all(&staging);
+
+    let result = (|| -> Result<(), InstallError> {
+        let pkg = match (base, &rel.update) {
+            (Some(_), Some(u)) => u,
+            _ => &rel.full,
+        };
+        let base_size = base.map(|b| dir_size(&b.root_dir)).unwrap_or(0);
+        let need = base_size + pkg.size * if base.is_some() { 3 } else { 4 };
+        if let Some(free) = free_space(&vdir) {
+            if free < need {
+                return Err(format!(
+                    "Not enough disk space: about {} needed, {} free.",
+                    fmt_size(need),
+                    fmt_size(free)
+                )
+                .into());
+            }
+        }
+        let root = staging.join("Larp");
+        match base {
+            Some(b) => {
+                let mut done = 0;
+                copy_tree(&b.root_dir, &root, &mut done, base_size, progress, cancel)?;
+            }
+            None => fs::create_dir_all(&root)?,
+        }
+        download(pkg, &part, progress, cancel)?;
+        let written = extract_overlay(&part, &root, base.is_some(), progress, cancel)?;
+        if base.is_some() {
+            progress("Removing outdated files", 0, 0);
+            prune_stale(&root, &written)?;
+        }
+        if !root
+            .join(runtime_dir_name())
+            .join(run_script_name())
+            .is_file()
+        {
+            return Err(
+                format!("This release has no {} launcher script.", platform_label()).into(),
+            );
+        }
+        let meta = VersionMeta {
+            tag: rel.tag.clone(),
+            name: rel.name.clone(),
+            prerelease: rel.prerelease,
+            published: rel.published.clone(),
+            body: rel.body.clone(),
+            url: rel.url.clone(),
+            root: "Larp".into(),
+            copied_from: base.map(|b| b.meta.tag.clone()).unwrap_or_default(),
+            package: pkg.name.clone(),
+        };
+        write_json(&staging.join("version.json"), &meta)?;
+        fs::rename(&staging, &final_dir)?;
+        Ok(())
+    })();
+    let _ = fs::remove_file(&part);
+    if staging.exists() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+// ------------------------------------------------------------------ Proton
+
+#[derive(Clone)]
+pub struct ProtonInstall {
+    pub name: String,
+    pub path: PathBuf,
+    pub recommended: bool,
+}
+
+/// GE-Proton11-16 and later carry the shader translation fix larp needs.
+fn ge_proton_fixed(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("GE-Proton") else {
+        return false;
+    };
+    let mut it = rest.splitn(2, '-');
+    let major = it.next().and_then(|s| s.parse::<u32>().ok());
+    let minor = it
+        .next()
+        .and_then(|s| s.split('-').next())
+        .and_then(|s| s.parse::<u32>().ok());
+    match (major, minor) {
+        (Some(a), Some(b)) => a > 11 || (a == 11 && b >= 16),
+        _ => false,
+    }
+}
+
+fn natural_key(s: &str) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    let mut num = String::new();
+    let mut txt = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            if !txt.is_empty() {
+                out.push((0, std::mem::take(&mut txt)));
+            }
+            num.push(c);
+        } else {
+            if !num.is_empty() {
+                out.push((num.parse().unwrap_or(0), String::new()));
+                num.clear();
+            }
+            txt.push(c);
+        }
+    }
+    if !num.is_empty() {
+        out.push((num.parse().unwrap_or(0), String::new()));
+    }
+    if !txt.is_empty() {
+        out.push((0, txt));
+    }
+    out
+}
+
+pub fn detect_protons() -> Vec<ProtonInstall> {
+    let h = home();
+    let mut libraries: Vec<PathBuf> = Vec::new();
+    let push = |libs: &mut Vec<PathBuf>, p: PathBuf| {
+        if p.is_dir() && !libs.contains(&p) {
+            libs.push(p);
+        }
+    };
+    let roots = [
+        h.join(".local/share/Steam"),
+        h.join(".steam/root"),
+        h.join(".steam/steam"),
+        h.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+        h.join(".var/app/com.valvesoftware.Steam/data/Steam"),
+    ];
+    for r in &roots {
+        if !r.is_dir() {
+            continue;
+        }
+        push(&mut libraries, r.clone());
+        for vdf in [
+            r.join("steamapps/libraryfolders.vdf"),
+            r.join("config/libraryfolders.vdf"),
+        ] {
+            let Ok(text) = fs::read_to_string(vdf) else {
+                continue;
+            };
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split('"').collect();
+                // "path"    "/mnt/games/SteamLibrary"
+                if parts.len() >= 4 && parts[1] == "path" {
+                    push(&mut libraries, PathBuf::from(parts[3].replace("\\\\", "/")));
+                }
+            }
+        }
+    }
+    let mut cands: Vec<PathBuf> = Vec::new();
+    let list = |dir: PathBuf, only_proton: bool, out: &mut Vec<PathBuf>| {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                if !only_proton || e.file_name().to_string_lossy().starts_with("Proton") {
+                    out.push(e.path());
+                }
+            }
+        }
+    };
+    for l in &libraries {
+        list(l.join("steamapps/common"), true, &mut cands);
+        list(l.join("compatibilitytools.d"), false, &mut cands);
+    }
+    let system = std::env::var("LARP_SYSTEM_COMPAT_TOOLS")
+        .unwrap_or_else(|_| "/usr/share/steam/compatibilitytools.d".into());
+    list(PathBuf::from(system), false, &mut cands);
+
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut out: Vec<ProtonInstall> = Vec::new();
+    for c in cands {
+        if !c.join("proton").is_file() {
+            continue;
+        }
+        let canon = c.canonicalize().unwrap_or_else(|_| c.clone());
+        if !seen.insert(canon) {
+            continue;
+        }
+        let name = c
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let recommended = name == "Proton - Experimental" || ge_proton_fixed(&name);
+        out.push(ProtonInstall {
+            name,
+            path: c,
+            recommended,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.recommended
+            .cmp(&a.recommended)
+            .then_with(|| natural_key(&b.name).cmp(&natural_key(&a.name)))
+    });
+    out
+}
+
+// ------------------------------------------------------------------ environment and game
+
+pub fn resolve_game(path: &str) -> Option<PathBuf> {
+    let t = path.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let p = if let Some(rest) = t.strip_prefix("~/") {
+        home().join(rest)
+    } else {
+        PathBuf::from(t)
+    };
+    if p.is_dir() {
+        [p.join(GAME_EXE_NAME), p.join("game").join(GAME_EXE_NAME)]
+            .into_iter()
+            .find(|c| c.is_file())
+    } else if p.is_file() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+pub fn parse_env(text: &str) -> (Vec<(String, String)>, Vec<String>) {
+    let mut env = Vec::new();
+    let mut errors = Vec::new();
+    for (n, raw) in text.lines().enumerate() {
+        let mut line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(r) = line.strip_prefix("export ") {
+            line = r.trim();
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            errors.push(format!("Line {}: “{}” is not KEY=value", n + 1, raw.trim()));
+            continue;
+        };
+        let k = k.trim();
+        let valid = !k.is_empty()
+            && !k.starts_with(|c: char| c.is_ascii_digit())
+            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            errors.push(format!("Line {}: “{}” is not KEY=value", n + 1, raw.trim()));
+            continue;
+        }
+        let mut v = v.trim();
+        if v.len() >= 2
+            && (v.starts_with('"') && v.ends_with('"') || v.starts_with('\'') && v.ends_with('\''))
+        {
+            v = &v[1..v.len() - 1];
+        }
+        env.push((k.to_string(), v.to_string()));
+    }
+    (env, errors)
+}
+
+/// Environment variables to set for larp's scripts (on top of the inherited ones).
+pub fn build_env(cfg: &Config) -> (Vec<(String, String)>, Vec<String>) {
+    let mut vars: Vec<(String, String)> = Vec::new();
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    #[cfg(windows)]
+    let parts: Vec<String> = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(separator)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    #[cfg(not(windows))]
+    let mut parts: Vec<String> = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(separator)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    #[cfg(not(windows))]
+    for extra in [
+        home().join(".local/bin").to_string_lossy().into_owned(),
+        "/usr/local/bin".into(),
+        "/usr/bin".into(),
+        "/bin".into(),
+    ] {
+        if !parts.contains(&extra) {
+            parts.push(extra);
+        }
+    }
+    vars.push(("PATH".into(), parts.join(&separator.to_string())));
+    if cfg!(windows) && cfg.mfg_enabled {
+        vars.push(("LARP_MFG_UNLOCKER".into(), "1".into()));
+    }
+    if !cfg.proton_path.trim().is_empty() {
+        let p = cfg.proton_path.trim();
+        let p = if let Some(rest) = p.strip_prefix("~/") {
+            home().join(rest).to_string_lossy().into_owned()
+        } else {
+            p.to_string()
+        };
+        vars.push(("PROTONPATH".into(), p));
+    }
+    let (extra, errors) = parse_env(&cfg.extra_env);
+    for (k, v) in extra {
+        vars.retain(|(ek, _)| *ek != k);
+        vars.push((k, v));
+    }
+    (vars, errors)
+}
+
+pub fn env_get(vars: &[(String, String)], key: &str) -> Option<String> {
+    vars.iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var(key).ok())
+        .filter(|v| !v.is_empty())
+}
+
+pub fn command_exists(name: &str, vars: &[(String, String)]) -> bool {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    env_get(vars, "PATH")
+        .unwrap_or_default()
+        .split(separator)
+        .any(|d| {
+            let p = Path::new(d).join(name);
+            p.is_file() && {
+                #[cfg(windows)]
+                {
+                    true
+                }
+                #[cfg(not(windows))]
+                {
+                    fs::metadata(&p)
+                        .map(|m| {
+                            std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+                        })
+                        .unwrap_or(false)
+                }
+            }
+        })
+}
+
+/// Mirrors linux/common.sh: LARP_LINUX_DATA, else LARP_HOME, else XDG data/larp.
+pub fn larp_data_dir(vars: &[(String, String)]) -> PathBuf {
+    if let Some(v) = env_get(vars, "LARP_LINUX_DATA").or_else(|| env_get(vars, "LARP_HOME")) {
+        return PathBuf::from(v);
+    }
+    data_home().join("larp")
+}
+
+pub fn prefix_ready(vars: &[(String, String)]) -> bool {
+    if cfg!(windows) {
+        return true;
+    }
+    let cfg_file = env_get(vars, "LARP_LINUX_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config_home().join("larp").join("linux.env"));
+    if cfg_file.is_file() {
+        return true; // paths are managed there; let run.sh decide
+    }
+    let prefix = env_get(vars, "WINEPREFIX")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| larp_data_dir(vars).join("pfx"));
+    prefix.join("pfx").join("system.reg").is_file()
+}
+
+// ------------------------------------------------------------------ small tools
+
+/// Folder/file chooser through zenity or kdialog. Ok(None) = cancelled.
+pub fn pick_path(folder: bool, title: &str, start: &str) -> Result<Option<String>, String> {
+    use std::process::Command;
+    #[cfg(windows)]
+    {
+        let _ = (title, start);
+        let script = if folder {
+            "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object Windows.Forms.FolderBrowserDialog; if($d.ShowDialog() -eq 'OK'){ $d.SelectedPath }"
+        } else {
+            "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object Windows.Forms.OpenFileDialog; if($d.ShowDialog() -eq 'OK'){ $d.FileName }"
+        };
+        return match Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+        {
+            Ok(o) if o.status.success() => {
+                Ok(String::from_utf8_lossy(&o.stdout).trim().to_string().into())
+            }
+            Ok(_) => Ok(None),
+            Err(e) => Err(format!("Could not open the Windows file chooser: {e}")),
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, start);
+        let start_dir = if Path::new(start).exists() {
+            start.to_string()
+        } else {
+            home().to_string_lossy().into_owned()
+        };
+        let mut z = Command::new("zenity");
+        z.arg("--file-selection")
+            .arg(format!("--title={title}"))
+            .arg(format!("--filename={}/", start_dir.trim_end_matches('/')));
+        if folder {
+            z.arg("--directory");
+        }
+        match z.output() {
+            Ok(o) if o.status.success() => {
+                return Ok(Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty()))
+            }
+            Ok(_) => return Ok(None),
+            Err(_) => {}
+        }
+        let mut k = Command::new("kdialog");
+        if folder {
+            k.arg("--getexistingdirectory").arg(&start_dir);
+        } else {
+            k.arg("--getopenfilename")
+                .arg(&start_dir)
+                .arg("*.exe|Game executable");
+        }
+        match k.output() {
+            Ok(o) if o.status.success() => {
+                Ok(Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty()))
+            }
+            Ok(_) => Ok(None),
+            Err(_) => {
+                Err("No file chooser found. Install zenity or kdialog, or type the path.".into())
+            }
+        }
+    }
+}
+
+pub fn open_with_xdg(target: &str) -> bool {
+    #[cfg(windows)]
+    {
+        return std::process::Command::new("explorer")
+            .arg(target)
+            .spawn()
+            .is_ok();
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        Command::new("xdg-open")
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .is_ok()
+    }
+}
+
+/// Strips the markdown that the GitHub release notes use so they read as plain text.
+pub fn clean_notes(body: &str) -> String {
+    let mut out = Vec::new();
+    for line in body.replace('\r', "").lines() {
+        let mut s = line.replace("**", "").replace('`', "");
+        loop {
+            let t = s.trim_start();
+            match t.strip_prefix('>') {
+                Some(r) => s = r.trim_start().to_string(),
+                None => break,
+            }
+        }
+        let t = s.trim();
+        if t.starts_with("[!") && t.ends_with(']') {
+            let w = &t[2..t.len() - 1];
+            let mut c = w.chars();
+            s = match c.next() {
+                Some(f) => format!("{}{}:", f.to_uppercase(), c.as_str().to_lowercase()),
+                None => String::new(),
+            };
+        } else if t.starts_with('#') {
+            s = t.trim_start_matches('#').trim().to_string();
+        } else if let Some(r) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            let indent = s.len() - s.trim_start().len();
+            s = format!("{}• {}", " ".repeat(indent), r);
+        }
+        out.push(s);
+    }
+    out.join("\n").trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn hash_tree(root: &Path) -> BTreeMap<String, String> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+            for e in fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(base, &p, out);
+                } else {
+                    let mut h = Sha256::new();
+                    h.update(fs::read(&p).unwrap());
+                    out.insert(
+                        p.strip_prefix(base).unwrap().to_string_lossy().into_owned(),
+                        format!("{:x}", h.finalize()),
+                    );
+                }
+            }
+        }
+        let mut m = BTreeMap::new();
+        walk(root, root, &mut m);
+        m
+    }
+
+    #[test]
+    fn parse_helpers() {
+        assert_eq!(fmt_date("2026-12-07T17:31:00Z"), "07 Dec 2026");
+        assert_eq!(fmt_size(133_537_186), "127 MB");
+        assert!(
+            ge_proton_fixed("GE-Proton11-16")
+                && ge_proton_fixed("GE-Proton12-1")
+                && !ge_proton_fixed("GE-Proton11-3")
+                && !ge_proton_fixed("Proton 9.0")
+        );
+        let (e, errs) = parse_env("A=1\nexport B=\"x y\"\n# c\nbad line\n1X=2");
+        assert_eq!(
+            e,
+            vec![("A".into(), "1".into()), ("B".into(), "x y".into())]
+        );
+        assert_eq!(errs.len(), 2);
+        assert_eq!(safe_dir_name("v1.2.6-linux-rc.2"), "v1.2.6-linux-rc.2");
+        assert_eq!(
+            clean_notes("> [!WARNING]\n> - hi **x**"),
+            "Warning:\n• hi x"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn copy_and_update_matches_fresh_install() {
+        let tmp = std::env::temp_dir().join(format!("larp-test-{}", now_secs()));
+        std::env::set_var("XDG_DATA_HOME", &tmp);
+        let rels: Vec<Release> = match std::env::var("LARP_TEST_RELEASES") {
+            Ok(f) => {
+                serde_json::from_str::<Vec<serde_json::Value>>(&fs::read_to_string(f).unwrap())
+                    .unwrap()
+                    .iter()
+                    .filter_map(parse_release)
+                    .collect()
+            }
+            Err(_) => fetch_releases(DEFAULT_REPO).unwrap(),
+        };
+        let old = rels
+            .iter()
+            .find(|r| r.tag == "v1.2.4-linux")
+            .expect("old")
+            .clone();
+        let new = rels
+            .iter()
+            .find(|r| r.tag == "v1.2.6-linux-rc.2")
+            .expect("new")
+            .clone();
+        assert!(
+            new.update.is_some(),
+            "new release should have an update zip"
+        );
+        let noop = |_: &str, _: u64, _: u64| {};
+        let cancel = AtomicBool::new(false);
+
+        assert!(install(&old, None, &noop, &cancel).is_ok());
+        let base = installed_versions()
+            .into_iter()
+            .find(|i| i.meta.tag == old.tag)
+            .unwrap();
+        // user data and leftovers inside the base folder
+        fs::write(base.root_dir.join("options.ini"), "user=1").unwrap();
+        fs::write(base.root_dir.join("controls.ini"), "mine=1").unwrap();
+        fs::write(base.root_dir.join("linux/stale.txt"), "x").unwrap();
+        fs::write(base.root_dir.join("bin/shader-replace/old.dxil"), "x").unwrap();
+        fs::write(base.root_dir.join("bin/custom.dll"), "x").unwrap();
+        fs::create_dir_all(base.root_dir.join("bin/shader-replace/heap-1")).unwrap();
+        fs::write(
+            base.root_dir.join("bin/shader-replace/heap-1/old2.dxil"),
+            "x",
+        )
+        .unwrap();
+
+        let stages = Mutex::new(BTreeSet::new());
+        let rec = |s: &str, _: u64, _: u64| {
+            stages.lock().unwrap().insert(s.to_string());
+        };
+        assert!(install(&new, Some(&base), &rec, &cancel).is_ok());
+        println!("stages: {:?}", stages.lock().unwrap());
+        let copy = installed_versions()
+            .into_iter()
+            .find(|i| i.meta.tag == new.tag)
+            .unwrap();
+        assert_eq!(copy.meta.copied_from, old.tag);
+        assert_eq!(
+            fs::read_to_string(copy.root_dir.join("options.ini")).unwrap(),
+            "user=1"
+        );
+        assert_eq!(
+            fs::read_to_string(copy.root_dir.join("controls.ini")).unwrap(),
+            "mine=1"
+        );
+        assert!(!copy.root_dir.join("linux/stale.txt").exists());
+        assert!(!copy.root_dir.join("bin/shader-replace/old.dxil").exists());
+        assert!(!copy.root_dir.join("bin/shader-replace/heap-1").exists());
+        assert!(copy.root_dir.join("bin/custom.dll").exists());
+        assert!(
+            base.root_dir.join("linux/stale.txt").exists(),
+            "base must stay untouched"
+        );
+
+        // A fresh install of the new release must match the copy except for the user's files.
+        let mut fresh_rel = new.clone();
+        fresh_rel.tag = "fresh-new".into();
+        assert!(install(&fresh_rel, None, &noop, &cancel).is_ok());
+        let fresh = installed_versions()
+            .into_iter()
+            .find(|i| i.meta.tag == "fresh-new")
+            .unwrap();
+        let mut a = hash_tree(&copy.root_dir);
+        let mut b = hash_tree(&fresh.root_dir);
+        for k in ["options.ini", "controls.ini", "bin/custom.dll", "BUILD.txt"] {
+            a.remove(k);
+            b.remove(k);
+        }
+        let only_a: Vec<_> = a.keys().filter(|k| !b.contains_key(*k)).collect();
+        let only_b: Vec<_> = b.keys().filter(|k| !a.contains_key(*k)).collect();
+        let differ: Vec<_> = a
+            .iter()
+            .filter(|(k, v)| b.get(*k).map(|x| x != *v).unwrap_or(false))
+            .map(|(k, _)| k)
+            .collect();
+        println!("only in copy: {only_a:?}\nonly in fresh: {only_b:?}\ndiffering: {differ:?}");
+        assert!(only_a.is_empty() && only_b.is_empty() && differ.is_empty());
+
+        // Cancel leaves nothing behind.
+        let c2 = AtomicBool::new(true);
+        let mut r3 = new.clone();
+        r3.tag = "cancelme".into();
+        assert!(matches!(
+            install(&r3, Some(&base), &noop, &c2),
+            Err(InstallError::Cancelled)
+        ));
+        let leftovers: Vec<_> = fs::read_dir(versions_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        println!("dirs: {leftovers:?}");
+        assert!(!leftovers.iter().any(|n| n.contains("cancelme")));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

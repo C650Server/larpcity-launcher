@@ -1,0 +1,22 @@
+name: Build Windows launcher
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          target: x86_64-pc-windows-msvc
+      - name: Build release
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Upload launcher
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-launcher-windows
+          path: target/x86_64-pc-windows-msvc/release/larp-launcher.exe
