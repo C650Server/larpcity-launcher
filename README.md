@@ -17,6 +17,14 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 
 The launcher does not bundle or download third-party Streamline, MFG Unlocker, or OptiScaler DLLs. Bring your own files and follow their licenses.
 
+## Screenshots
+
+![Versions page](assets/1.png)
+
+![Launcher settings](assets/2.png)
+
+![Launcher logs](assets/3.png)
+
 ## LarpCity Neo
 
 On Windows, enable **Settings → Build channel → Use LarpCity Neo** to switch the Versions
