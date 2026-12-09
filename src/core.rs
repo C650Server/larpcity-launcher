@@ -556,7 +556,7 @@ pub fn installed_versions_for(neo: bool) -> Vec<Installed> {
                 meta.root = if neo { "LarpNeo" } else { "Larp" }.into();
             }
             let root_dir = dir.join(&meta.root);
-            let valid = if neo {
+            let valid = if neo || cfg!(windows) {
                 cfg!(windows) && root_dir.join("bin").join("larp.exe").is_file()
             } else {
                 root_dir
@@ -767,7 +767,7 @@ fn extract_overlay(
     for i in 0..zip.len() {
         let f = zip.by_index_raw(i).map_err(|e| e.to_string())?;
         if let Some(p) = f.enclosed_name() {
-            let marker = if neo {
+            let marker = if neo || cfg!(windows) {
                 "bin/larp.exe".to_string()
             } else {
                 format!("{}/{}", runtime_dir_name(), run_script_name())
@@ -959,7 +959,7 @@ pub fn install(
             progress("Removing outdated files", 0, 0);
             prune_stale(&root, &written)?;
         }
-        let valid = if rel.neo {
+        let valid = if rel.neo || cfg!(windows) {
             cfg!(windows) && root.join("bin").join("larp.exe").is_file()
         } else {
             root.join(runtime_dir_name())
