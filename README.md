@@ -39,6 +39,13 @@ Use **Settings → Export settings** to write `config-export.json` in the launch
 or **Import settings…** to restore a JSON settings file. The export contains launcher paths,
 the active release channel, and log preferences, but never includes game files or third-party DLLs.
 
+## Save manager
+
+Settings includes **Export saves**, **Import saves…**, and **Open save folder** for the selected
+installed version. Save archives are ZIP files stored in the launcher data folder. The game save
+directory is `<Larp directory>/data/7952987A/saves` on Windows and Linux; importing overwrites
+files with matching names.
+
 ## Build
 
 ### Linux

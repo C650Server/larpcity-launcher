@@ -51,6 +51,7 @@ enum PickTarget {
     Proton,
     MfgFile,
     ConfigImport,
+    SavesImport,
 }
 
 enum Msg {
@@ -94,6 +95,9 @@ enum Act {
     OpenUrl(String),
     InstallMfg,
     ExportConfig,
+    ExportSaves,
+    ImportSaves,
+    OpenSaves,
     SetNeo(bool),
 }
 
@@ -586,6 +590,9 @@ impl App {
                                 "The selected file is not a valid launcher settings JSON file.",
                             ),
                         },
+                        PickTarget::SavesImport => {
+                            self.import_saves_from(&PathBuf::from(p));
+                        }
                         PickTarget::Proton => {
                             self.cfg.proton_path = p;
                             self.proton_custom = true;
@@ -625,6 +632,15 @@ impl App {
                 false,
                 "Import launcher settings".to_string(),
                 config_file().to_string_lossy().into_owned(),
+            ),
+            PickTarget::SavesImport => (
+                false,
+                "Import save archive".to_string(),
+                data_home()
+                    .join("larp-launcher")
+                    .join("saves")
+                    .to_string_lossy()
+                    .into_owned(),
             ),
             PickTarget::Proton => {
                 let steam = home().join(".steam/steam/compatibilitytools.d");
@@ -1066,6 +1082,56 @@ impl App {
         larp_data_dir(&build_env(&self.cfg).0)
     }
 
+    fn selected_saves_dir(&self) -> Option<PathBuf> {
+        self.installed_by_tag(&self.cfg.selected_version)
+            .map(|i| saves_dir_for(&i.root_dir))
+    }
+
+    fn export_saves_now(&mut self) {
+        let Some(source) = self.selected_saves_dir() else {
+            self.alert(
+                "No version selected",
+                "Install and select a version before managing saves.",
+            );
+            return;
+        };
+        let tag = safe_dir_name(&self.cfg.selected_version);
+        let archive = data_home()
+            .join("larp-launcher")
+            .join("saves")
+            .join(format!("{tag}-{}.zip", now_secs()));
+        match export_saves(&source, &archive) {
+            Ok(count) => self.alert(
+                "Saves exported",
+                format!("Exported {count} file(s) to:\n{}", archive.display()),
+            ),
+            Err(e) => self.alert("Save export failed", e.to_string()),
+        }
+    }
+
+    fn import_saves_from(&mut self, archive: &PathBuf) {
+        let Some(destination) = self.selected_saves_dir() else {
+            self.alert(
+                "No version selected",
+                "Install and select a version before importing saves.",
+            );
+            return;
+        };
+        match import_saves(archive, &destination) {
+            Ok(count) => {
+                self.alert(
+                    "Saves imported",
+                    format!("Imported {count} file(s) into:\n{}", destination.display()),
+                );
+                self.log_line(&format!(
+                    "[launcher] Imported saves from {}.\n",
+                    archive.display()
+                ));
+            }
+            Err(e) => self.alert("Save import failed", e),
+        }
+    }
+
     fn apply(&mut self, act: Act) {
         match act {
             Act::Goto(p) => self.page = p,
@@ -1136,6 +1202,13 @@ impl App {
                         format!("Saved to:\n{}", path.display()),
                     ),
                     Err(e) => self.alert("Export failed", e.to_string()),
+                }
+            }
+            Act::ExportSaves => self.export_saves_now(),
+            Act::ImportSaves => self.browse(PickTarget::SavesImport),
+            Act::OpenSaves => {
+                if let Some(path) = self.selected_saves_dir() {
+                    self.open_dir(path);
                 }
             }
             Act::OpenUrl(url) => {
@@ -1863,6 +1936,28 @@ impl App {
                             acts.push(Act::Browse(PickTarget::ConfigImport));
                         }
                         ui.label(muted("JSON format; includes the active channel, paths, and log preferences."));
+                    });
+                    ui.end_row();
+
+                    ui.label("Save manager");
+                    ui.vertical(|ui| {
+                        if let Some(path) = self.selected_saves_dir() {
+                            ui.label(muted(format!("Save folder: {}", path.display())));
+                        } else {
+                            ui.label(muted("Install and select a version to manage its saves."));
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if button(ui, "Export saves").clicked() {
+                                acts.push(Act::ExportSaves);
+                            }
+                            if button(ui, "Import saves…").clicked() {
+                                acts.push(Act::ImportSaves);
+                            }
+                            if button(ui, "Open save folder").clicked() {
+                                acts.push(Act::OpenSaves);
+                            }
+                        });
+                        ui.label(muted("Windows and Linux use <Larp directory>/data/7952987A/saves. Imports replace files with the same names."));
                     });
                     ui.end_row();
 
