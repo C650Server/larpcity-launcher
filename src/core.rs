@@ -346,6 +346,15 @@ fn parse_asset(a: &serde_json::Value) -> Asset {
     }
 }
 
+fn asset_is_windows(name: &str) -> bool {
+    !name.contains("linux")
+        && (name.contains("windows") || name.contains("win32") || name.contains("-win"))
+}
+
+fn asset_is_linux(name: &str) -> bool {
+    name.contains("linux") && !name.contains("windows") && !name.contains("win32")
+}
+
 fn parse_release(r: &serde_json::Value, neo: bool) -> Option<Release> {
     if r["draft"].as_bool().unwrap_or(false) {
         return None;
@@ -358,11 +367,11 @@ fn parse_release(r: &serde_json::Value, neo: bool) -> Option<Release> {
     for a in assets {
         let name = a["name"].as_str().unwrap_or("").to_ascii_lowercase();
         let platform_match = if neo {
-            cfg!(windows) && name.contains("windows")
+            cfg!(windows) && asset_is_windows(&name)
         } else if cfg!(windows) {
-            name.contains("windows") || name.contains("win32") || name.contains("-win")
+            asset_is_windows(&name)
         } else {
-            name.contains("linux")
+            asset_is_linux(&name)
         };
         if !platform_match {
             continue;
@@ -1442,6 +1451,11 @@ mod tests {
 
     #[test]
     fn parse_helpers() {
+        assert!(asset_is_windows("larp-v1.3.1-windows-nvidia-full.zip"));
+        assert!(!asset_is_windows("larp-v1.3.1-linux-full.zip"));
+        assert!(!asset_is_windows("larp-v1.3.1-linux-windows-full.zip"));
+        assert!(asset_is_linux("larp-v1.3.1-linux-full.zip"));
+        assert!(!asset_is_linux("larp-v1.3.1-windows-full.zip"));
         assert_eq!(fmt_date("2026-12-07T17:31:00Z"), "07 Dec 2026");
         assert_eq!(fmt_size(133_537_186), "127 MB");
         assert!(
