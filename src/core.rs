@@ -7,6 +7,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::Mutex;
@@ -15,6 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_REPO: &str = "https://git.gtahub.st/gamingwithhomie69/larpcity";
 pub const DEFAULT_NEO_REPO: &str = "https://git.gtahub.st/gamingwithhomie69/larpcity-neo-full";
+pub const LAUNCHER_REPO: &str = "C650Server/larpcity-launcher";
 pub const GAME_EXE_NAME: &str = "game_scarlett_master.exe";
 
 #[derive(Clone, Debug, Default)]
@@ -421,7 +423,7 @@ pub fn safe_dir_name(tag: &str) -> String {
 
 // ------------------------------------------------------------------ releases
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Asset {
     pub name: String,
@@ -669,6 +671,207 @@ pub struct ReleaseCache {
     pub platform: String,
     #[serde(default)]
     pub gpu: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LauncherUpdate {
+    pub version: String,
+    pub release_url: String,
+    pub asset: Asset,
+}
+
+fn version_tuple(version: &str) -> Option<(u64, u64, u64)> {
+    let version = version
+        .trim()
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()?;
+    let mut parts = version.split('.');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
+}
+
+fn launcher_asset_matches(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let platform = if cfg!(windows) {
+        name.contains("windows") || name.contains("win32") || name.contains("-win")
+    } else {
+        name.contains("linux")
+    };
+    platform && name.contains("larp-launcher") && name.ends_with(".zip")
+}
+
+fn github_auth(req: ureq::Request) -> ureq::Request {
+    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+        if !token.trim().is_empty() {
+            return req.set("Authorization", &format!("Bearer {}", token.trim()));
+        }
+    }
+    req
+}
+
+/// Checks the public launcher repository for a newer stable release.
+pub fn fetch_launcher_update() -> Result<Option<LauncherUpdate>, String> {
+    let url = format!("https://api.github.com/repos/{LAUNCHER_REPO}/releases/latest");
+    let req = github_auth(
+        agent()
+            .get(&url)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28"),
+    );
+    let response = req
+        .call()
+        .map_err(|e| http_error(e, "The launcher update release"))?;
+    let release: serde_json::Value = response
+        .into_json()
+        .map_err(|e| format!("Could not read the launcher update information ({e})."))?;
+    let tag = release["tag_name"]
+        .as_str()
+        .ok_or("The launcher release did not contain a tag.")?
+        .to_string();
+    let version = tag.trim_start_matches('v').to_string();
+    let latest = version_tuple(&version).ok_or("The launcher release has an invalid version.")?;
+    let current =
+        version_tuple(APP_VERSION).ok_or("The installed launcher has an invalid version.")?;
+    if latest <= current {
+        return Ok(None);
+    }
+
+    let asset = release["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|asset| {
+            asset["name"]
+                .as_str()
+                .map(launcher_asset_matches)
+                .unwrap_or(false)
+        })
+        .map(parse_asset)
+        .find(|asset| !asset.url.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Release {tag} has no {} launcher archive.",
+                platform_label()
+            )
+        })?;
+
+    Ok(Some(LauncherUpdate {
+        version,
+        release_url: release["html_url"].as_str().unwrap_or("").to_string(),
+        asset,
+    }))
+}
+
+fn launcher_zip_binary(zip_path: &Path, destination: &Path) -> Result<(), String> {
+    let wanted = if cfg!(windows) {
+        "larp-launcher.exe"
+    } else {
+        "larp-launcher"
+    };
+    let mut zip = zip::ZipArchive::new(File::open(zip_path).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("The launcher update is not a valid ZIP archive ({e})."))?;
+    for index in 0..zip.len() {
+        let mut entry = zip
+            .by_index(index)
+            .map_err(|e| format!("Could not read the launcher update ({e})."))?;
+        if !entry.is_file() {
+            continue;
+        }
+        let Some(path) = entry.enclosed_name() else {
+            return Err("The launcher update contains an unsafe path.".into());
+        };
+        if path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
+        {
+            let mut output = File::create(destination).map_err(|e| e.to_string())?;
+            io::copy(&mut entry, &mut output).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
+    Err(format!("The launcher update does not contain {wanted}."))
+}
+
+#[cfg(not(windows))]
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+/// Downloads and stages a launcher update, then starts a helper that replaces
+/// the running executable after this process exits and launches the new one.
+pub fn install_launcher_update(update: &LauncherUpdate) -> Result<(), String> {
+    let current =
+        std::env::current_exe().map_err(|e| format!("Could not locate the launcher: {e}"))?;
+    let stage = std::env::temp_dir().join(format!(
+        "larp-launcher-update-{}-{}",
+        safe_dir_name(&update.version),
+        now_secs()
+    ));
+    fs::create_dir_all(&stage).map_err(|e| format!("Could not create the update folder: {e}"))?;
+    let archive = stage.join("launcher.zip");
+    let cancel = AtomicBool::new(false);
+    match download(&update.asset, &archive, &|_, _, _| {}, &cancel) {
+        Ok(()) => {}
+        Err(InstallError::Cancelled) => return Err("Launcher update cancelled.".into()),
+        Err(InstallError::Failed(e)) => return Err(e),
+    }
+
+    let new_binary = stage.join(if cfg!(windows) {
+        "larp-launcher.exe"
+    } else {
+        "larp-launcher"
+    });
+    launcher_zip_binary(&archive, &new_binary)?;
+
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+        fs::set_permissions(&new_binary, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("Could not prepare the new launcher: {e}"))?;
+        let script = stage.join("update.sh");
+        let body = format!(
+            "#!/bin/sh\nold={}\nnew={}\npid={}\nwhile kill -0 \"$pid\" 2>/dev/null; do sleep 1; done\ntmp=\"$old.new\"\ncp \"$new\" \"$tmp\" && chmod 755 \"$tmp\" && mv -f \"$tmp\" \"$old\"\nexec \"$old\"\n",
+            shell_quote(&current),
+            shell_quote(&new_binary),
+            std::process::id()
+        );
+        fs::write(&script, body)
+            .map_err(|e| format!("Could not prepare the update helper: {e}"))?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("Could not prepare the update helper: {e}"))?;
+        Command::new("sh")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Could not start the update helper: {e}"))?;
+    }
+
+    #[cfg(windows)]
+    {
+        let script = stage.join("update.cmd");
+        let body = format!(
+            "@echo off\r\nsetlocal\r\nset \"OLD={}\"\r\nset \"NEW={}\"\r\nset \"PID={}\"\r\n:wait\r\ntasklist /FI \"PID eq %PID%\" | findstr /C:\" %PID% \" >nul\r\nif not errorlevel 1 (\r\n  timeout /t 1 /nobreak >nul\r\n  goto wait\r\n)\r\ncopy /y \"%NEW%\" \"%OLD%\" >nul\r\nif errorlevel 1 (\r\n  start \"\" \"%OLD%\"\r\n  del \"%~f0\" >nul 2>nul\r\n  exit /b 1\r\n)\r\nstart \"\" \"%OLD%\"\r\ndel \"%NEW%\" >nul 2>nul\r\ndel \"%~f0\" >nul 2>nul\r\n",
+            current.display(),
+            new_binary.display(),
+            std::process::id()
+        );
+        fs::write(&script, body)
+            .map_err(|e| format!("Could not prepare the update helper: {e}"))?;
+        Command::new("cmd")
+            .args(["/C", "start", "", "/b"])
+            .arg(&script)
+            .spawn()
+            .map_err(|e| format!("Could not start the update helper: {e}"))?;
+    }
+
+    Ok(())
 }
 
 // ------------------------------------------------------------------ installed versions
@@ -1614,6 +1817,11 @@ mod tests {
         assert!(!asset_is_windows("larp-v1.3.1-linux-windows-full.zip"));
         assert!(asset_is_linux("larp-v1.3.1-linux-full.zip"));
         assert!(!asset_is_linux("larp-v1.3.1-windows-full.zip"));
+        assert_eq!(version_tuple("v2.3.0"), Some((2, 3, 0)));
+        assert_eq!(version_tuple("2.4.1-beta.1"), Some((2, 4, 1)));
+        assert!(launcher_asset_matches(
+            "larp-launcher-v2.4.0-linux-x86_64.zip"
+        ));
         assert_eq!(fmt_date("2026-12-07T17:31:00Z"), "07 Dec 2026");
         assert_eq!(fmt_size(133_537_186), "127 MB");
         assert!(

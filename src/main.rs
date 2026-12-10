@@ -57,6 +57,8 @@ enum PickTarget {
 
 enum Msg {
     Releases(String, Result<Vec<Release>, String>),
+    LauncherCheck(Result<Option<LauncherUpdate>, String>),
+    LauncherUpdated(Result<(), String>),
     InstallDone(String, Result<(), Option<String>>),
     Log(String),
     ProcExit {
@@ -103,6 +105,8 @@ enum Act {
     ImportSaves,
     OpenSaves,
     SetNeo(bool),
+    CheckLauncherUpdate,
+    ApplyLauncherUpdate,
 }
 
 struct InstallJob {
@@ -150,6 +154,10 @@ struct App {
     game_settings_target: String,
     game_settings_saved_text: String,
     game_settings_status: String,
+    launcher_update: Option<LauncherUpdate>,
+    launcher_update_status: String,
+    launcher_checking: bool,
+    launcher_updating: bool,
 }
 
 fn now_ms() -> u64 {
@@ -343,6 +351,10 @@ impl App {
             game_settings_target: String::new(),
             game_settings_saved_text: String::new(),
             game_settings_status: String::new(),
+            launcher_update: None,
+            launcher_update_status: "Checking for launcher updates…".into(),
+            launcher_checking: false,
+            launcher_updating: false,
         };
         if let Ok(text) = std::fs::read_to_string(releases_cache()) {
             if let Ok(c) = serde_json::from_str::<ReleaseCache>(&text) {
@@ -358,6 +370,7 @@ impl App {
         app.refresh_installed();
         app.rescan_protons();
         app.refresh_releases();
+        app.check_launcher_update();
         app
     }
 
@@ -700,6 +713,45 @@ impl App {
         });
     }
 
+    fn check_launcher_update(&mut self) {
+        if self.launcher_checking || self.launcher_updating {
+            return;
+        }
+        self.launcher_checking = true;
+        self.launcher_update_status = "Checking for launcher updates…".into();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let result = fetch_launcher_update();
+            let _ = tx.send(Msg::LauncherCheck(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_launcher_update(&mut self) {
+        if self.launcher_updating {
+            return;
+        }
+        if self.running.is_some() || self.job.is_some() {
+            self.alert(
+                "Launcher is busy",
+                "Stop the game and wait for any version install to finish before updating the launcher.",
+            );
+            return;
+        }
+        let Some(update) = self.launcher_update.clone() else {
+            self.check_launcher_update();
+            return;
+        };
+        self.launcher_updating = true;
+        self.launcher_update_status = format!("Downloading launcher {}…", update.version);
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let result = install_launcher_update(&update);
+            let _ = tx.send(Msg::LauncherUpdated(result));
+            ctx.request_repaint();
+        });
+    }
+
     fn release(&self, tag: &str) -> Option<&Release> {
         self.releases.iter().find(|r| r.tag == tag)
     }
@@ -759,6 +811,41 @@ impl App {
 
     fn handle(&mut self, m: Msg) {
         match m {
+            Msg::LauncherCheck(result) => {
+                self.launcher_checking = false;
+                match result {
+                    Ok(Some(update)) => {
+                        self.launcher_update_status = format!(
+                            "Launcher {} is available. The launcher will restart after updating.",
+                            update.version
+                        );
+                        self.launcher_update = Some(update);
+                    }
+                    Ok(None) => {
+                        self.launcher_update_status =
+                            format!("Launcher is up to date ({APP_VERSION}).");
+                        self.launcher_update = None;
+                    }
+                    Err(error) => {
+                        self.launcher_update_status =
+                            format!("Launcher update check failed: {error}");
+                    }
+                }
+            }
+            Msg::LauncherUpdated(result) => {
+                self.launcher_updating = false;
+                match result {
+                    Ok(()) => {
+                        self.log_line("[launcher] Update staged. Restarting launcher…\n");
+                        self.allow_close = true;
+                        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(error) => {
+                        self.launcher_update_status = format!("Launcher update failed: {error}");
+                        self.alert("Launcher update failed", error);
+                    }
+                }
+            }
             Msg::Releases(repo, res) => {
                 self.fetching = false;
                 match res {
@@ -1492,6 +1579,8 @@ impl App {
             }
             Act::InstallMfg => self.install_mfg(),
             Act::SetNeo(neo) => self.switch_channel(neo),
+            Act::CheckLauncherUpdate => self.check_launcher_update(),
+            Act::ApplyLauncherUpdate => self.start_launcher_update(),
         }
     }
 
@@ -2051,6 +2140,55 @@ impl App {
                         ui.label(RichText::new(format!("{} build", platform_label())).color(OK));
                         ui.label(muted(format!("GPU: {}", self.gpu.name)));
                         ui.label(muted("Only releases matching this platform and GPU are shown."));
+                    });
+                    ui.end_row();
+
+                    ui.label("Launcher updates");
+                    let update_version = self
+                        .launcher_update
+                        .as_ref()
+                        .map(|update| update.version.clone());
+                    let release_url = self
+                        .launcher_update
+                        .as_ref()
+                        .map(|update| update.release_url.clone());
+                    let can_update = update_version.is_some()
+                        && !self.launcher_checking
+                        && !self.launcher_updating
+                        && self.running.is_none()
+                        && self.job.is_none();
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.launcher_checking && !self.launcher_updating,
+                                    egui::Button::new("Check for updates"),
+                                )
+                                .clicked()
+                            {
+                                acts.push(Act::CheckLauncherUpdate);
+                            }
+                            if let Some(version) = &update_version {
+                                if ui
+                                    .add_enabled(
+                                        can_update,
+                                        egui::Button::new(format!("Update to {version}")),
+                                    )
+                                    .clicked()
+                                {
+                                    acts.push(Act::ApplyLauncherUpdate);
+                                }
+                            }
+                            if let Some(url) = &release_url {
+                                if button(ui, "Release notes").clicked() {
+                                    acts.push(Act::OpenUrl(url.clone()));
+                                }
+                            }
+                        });
+                        ui.label(muted(self.launcher_update_status.clone()));
+                        if self.launcher_updating {
+                            ui.label(muted("The launcher will restart automatically when the update is ready."));
+                        }
                     });
                     ui.end_row();
 
