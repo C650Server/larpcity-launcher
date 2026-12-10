@@ -57,6 +57,27 @@ pub fn setup_script_name() -> &'static str {
     }
 }
 
+/// Build a command line for running a Windows batch script. `cmd.exe` has
+/// special parsing rules for `/C`, especially when the script path contains
+/// spaces. Passing one fully quoted command string keeps the script and its
+/// arguments together instead of letting `cmd.exe` truncate them at the first
+/// space.
+pub fn windows_script_command(script: &Path, args: &[String]) -> Vec<String> {
+    fn quote(value: &str) -> String {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    }
+
+    let mut command = vec![quote(&script.to_string_lossy())];
+    command.extend(args.iter().map(|arg| quote(arg)));
+    vec![
+        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()),
+        "/D".into(),
+        "/S".into(),
+        "/C".into(),
+        format!("\"{}\"", command.join(" ")),
+    ]
+}
+
 pub fn detect_gpu() -> GpuInfo {
     #[cfg(windows)]
     {
@@ -1826,6 +1847,13 @@ mod tests {
         assert!(launcher_asset_matches(
             "larp-launcher-v2.4.0-linux-x86_64.zip"
         ));
+        let windows_cmd = windows_script_command(
+            Path::new(r"C:\Program Files\Larp City\series-x.cmd"),
+            &[r"C:\Games\Game\game_scarlett_master.exe".into()],
+        );
+        assert_eq!(windows_cmd[1..4], ["/D", "/S", "/C"]);
+        assert!(windows_cmd[4].contains(r#""C:\Program Files\Larp City\series-x.cmd"#));
+        assert!(windows_cmd[4].contains(r#""C:\Games\Game\game_scarlett_master.exe"#));
         assert_eq!(fmt_date("2026-12-07T17:31:00Z"), "07 Dec 2026");
         assert_eq!(fmt_size(133_537_186), "127 MB");
         assert!(

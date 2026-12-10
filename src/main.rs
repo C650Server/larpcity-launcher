@@ -1194,11 +1194,14 @@ impl App {
             } else {
                 "series-x.cmd"
             });
-            let cmd = vec![
-                "cmd.exe".to_string(),
-                "/C".to_string(),
-                script.to_string_lossy().into_owned(),
-            ];
+            if !script.is_file() {
+                self.alert(
+                    "Neo launcher script missing",
+                    format!("Could not find {}.", script.display()),
+                );
+                return;
+            }
+            let cmd = windows_script_command(&script, &[]);
             if self.start_process(Kind::Play, &inst.meta.tag, cmd, inst.root_dir, env) {
                 self.play_status = format!("Running Neo {}", inst.meta.tag);
             }
@@ -1218,13 +1221,15 @@ impl App {
                 .join(runtime_dir_name())
                 .join(run_script_name())
         };
+        if !script.is_file() {
+            self.alert(
+                "Launcher script missing",
+                format!("Could not find {}.", script.display()),
+            );
+            return;
+        }
         let mut cmd = if cfg!(windows) {
-            vec![
-                "cmd.exe".to_string(),
-                "/C".to_string(),
-                script.to_string_lossy().into_owned(),
-                game.to_string_lossy().into_owned(),
-            ]
+            windows_script_command(&script, &[game.to_string_lossy().into_owned()])
         } else {
             vec![
                 "bash".to_string(),
