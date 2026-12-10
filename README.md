@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **2.2.0**
+Current release: **2.2.1**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -20,7 +20,7 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 
 The launcher does not bundle or download third-party Streamline, MFG Unlocker, or OptiScaler DLLs. Bring your own files and follow their licenses.
 
-## Screenshots (Linux)
+## Screenshots
 
 ![Versions page](assets/1.png)
 
@@ -31,7 +31,7 @@ The launcher does not bundle or download third-party Streamline, MFG Unlocker, o
 ## LarpCity Neo
 
 On Windows, enable **Settings → Build channel → Use LarpCity Neo** to switch the Versions
-page to the experimental C++ repository at `larpcity/larpcity-neo`. Neo releases are installed
+page to the experimental C++ repository at `https://git.gtahub.st/gamingwithhomie69/larpcity-neo-full`. Neo releases are installed
 separately from regular LarpCity versions and launch through their bundled `series-x.cmd` or
 `series-s.cmd` command. Neo is experimental, Windows-only, and should always be installed in
 its own `LarpNeo` folder; it does not replace a regular `Larp` install.
