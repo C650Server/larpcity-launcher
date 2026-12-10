@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **2.3.2**
+Current release: **2.3.3**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 

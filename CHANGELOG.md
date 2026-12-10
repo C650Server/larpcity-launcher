@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.3.3 - 2026-12-10
+
+### Fixed
+
+- Fixed Windows Play launching for installations whose paths contain spaces by quoting the batch script and game path as one `cmd.exe` command.
+- Added a clear error when the selected Windows or Neo launcher script is missing instead of silently exiting.
+
 ## 2.3.2 - 2026-12-10
 
 ### Changed
