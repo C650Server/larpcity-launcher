@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **2.3.0**
+Current release: **2.3.1**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -20,8 +20,16 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - Blue UI theme with persistent settings, JSON import/export, and configurable log level.
 - Optional Windows-only LarpCity Neo mode for the experimental C++ builds, with a separate
   `LarpNeo` version store and launch commands.
+- In-launcher update checks and one-click updates for the launcher itself.
 
 The launcher does not bundle or download third-party Streamline, MFG Unlocker, or OptiScaler DLLs. Bring your own files and follow their licenses.
+
+## Launcher updates
+
+The launcher checks for updates automatically at startup. You can also open **Settings → Launcher
+updates** to check manually. When one is available, **Update** downloads the platform-specific archive from the public launcher repository,
+verifies its GitHub checksum when provided, replaces the running launcher after it exits, and
+restarts it automatically. No manual browser download is required.
 
 ## Screenshots
 

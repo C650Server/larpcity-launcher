@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.3.1 - 2026-12-10
+
+### Added
+
+- In-launcher update checks and one-click platform-specific launcher updates with checksum verification.
+- The updater replaces the running launcher only after it exits, then restarts it automatically on Linux or Windows.
+
 ## 2.3.0 - 2026-12-10
 
 ### Added
