@@ -2364,7 +2364,7 @@ impl App {
                                 }
                             }
                         });
-                        ui.label(muted("GitHub owner/repository for the active build channel. Press Refresh on Versions after changing it."));
+                        ui.label(muted("Release repository URL for the active build channel. Press Refresh on Versions after changing it."));
                     });
                     ui.end_row();
 
@@ -2544,6 +2544,10 @@ impl App {
                                     &[
                                         ("default", "Default"),
                                         ("4k", "4K / 2160p"),
+                                        ("2560x1080", "Ultrawide 1080p (2560×1080)"),
+                                        ("3440x1440", "Ultrawide 1440p (3440×1440)"),
+                                        ("3840x1600", "Ultrawide 1600p (3840×1600)"),
+                                        ("5120x1440", "Super ultrawide (5120×1440)"),
                                         ("1440p", "1440p"),
                                         ("1080p", "1080p"),
                                         ("936p", "936p"),

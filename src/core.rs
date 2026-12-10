@@ -14,8 +14,8 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DEFAULT_REPO: &str = "https://git.gtahub.st/gamingwithhomie69/larpcity";
-pub const DEFAULT_NEO_REPO: &str = "https://git.gtahub.st/gamingwithhomie69/larpcity-neo-full";
+pub const DEFAULT_REPO: &str = "https://git.larpcity.xyz/larpcity/larp";
+pub const DEFAULT_NEO_REPO: &str = "https://git.larpcity.xyz/larpcity/larpcity-neo";
 pub const LAUNCHER_REPO: &str = "C650Server/larpcity-launcher";
 pub const GAME_EXE_NAME: &str = "game_scarlett_master.exe";
 
@@ -246,6 +246,8 @@ pub fn load_config() -> Config {
             "larpcity/larp"
                 | "https://github.com/larpcity/larp"
                 | "https://github.com/larpcity/larp.git"
+                | "https://git.gtahub.st/gamingwithhomie69/larpcity"
+                | "https://git.gtahub.st/gamingwithhomie69/larpcity/"
         )
     {
         cfg.repo = DEFAULT_REPO.into();
@@ -256,6 +258,8 @@ pub fn load_config() -> Config {
             "larpcity/larpcity-neo"
                 | "https://github.com/larpcity/larpcity-neo"
                 | "https://github.com/larpcity/larpcity-neo.git"
+                | "https://git.gtahub.st/gamingwithhomie69/larpcity-neo-full"
+                | "https://git.gtahub.st/gamingwithhomie69/larpcity-neo-full/"
         )
     {
         cfg.neo_repo = DEFAULT_NEO_REPO.into();
@@ -651,7 +655,7 @@ pub fn fetch_releases(repo: &str) -> Result<Vec<Release>, String> {
             break;
         }
     }
-    let neo = repo_path.ends_with("/larpcity-neo-full");
+    let neo = repo_path.ends_with("/larpcity-neo") || repo_path.ends_with("/larpcity-neo-full");
     let mut rels: Vec<Release> = raw.iter().filter_map(|r| parse_release(r, neo)).collect();
     for rel in &mut rels {
         if rel.url.is_empty() {
