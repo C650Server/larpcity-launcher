@@ -57,25 +57,21 @@ pub fn setup_script_name() -> &'static str {
     }
 }
 
-/// Build a command line for running a Windows batch script. `cmd.exe` has
-/// special parsing rules for `/C`, especially when the script path contains
-/// spaces. Passing one fully quoted command string keeps the script and its
-/// arguments together instead of letting `cmd.exe` truncate them at the first
-/// space.
+/// Build arguments for running a Windows batch script. The script and its
+/// arguments stay as separate raw Windows arguments so Rust can apply the
+/// correct process-level quoting. Embedding quotes inside the `/C` argument
+/// makes `cmd.exe` receive literal `\"` characters.
 pub fn windows_script_command(script: &Path, args: &[String]) -> Vec<String> {
-    fn quote(value: &str) -> String {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    }
-
-    let mut command = vec![quote(&script.to_string_lossy())];
-    command.extend(args.iter().map(|arg| quote(arg)));
-    vec![
+    let mut command = vec![
         std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()),
         "/D".into(),
         "/S".into(),
         "/C".into(),
-        format!("\"{}\"", command.join(" ")),
-    ]
+        "call".into(),
+        script.to_string_lossy().into_owned(),
+    ];
+    command.extend(args.iter().cloned());
+    command
 }
 
 pub fn detect_gpu() -> GpuInfo {
@@ -155,6 +151,7 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+#[cfg(not(windows))]
 fn xdg(var: &str, fallback: &[&str]) -> PathBuf {
     match std::env::var_os(var) {
         Some(v) if !v.is_empty() && Path::new(&v).is_absolute() => PathBuf::from(v),
@@ -163,10 +160,30 @@ fn xdg(var: &str, fallback: &[&str]) -> PathBuf {
 }
 
 pub fn config_home() -> PathBuf {
-    xdg("XDG_CONFIG_HOME", &[".config"])
+    #[cfg(windows)]
+    {
+        return std::env::var_os("APPDATA")
+            .filter(|value| Path::new(value).is_absolute())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join("AppData").join("Roaming"));
+    }
+    #[cfg(not(windows))]
+    {
+        xdg("XDG_CONFIG_HOME", &[".config"])
+    }
 }
 pub fn data_home() -> PathBuf {
-    xdg("XDG_DATA_HOME", &[".local", "share"])
+    #[cfg(windows)]
+    {
+        return std::env::var_os("LOCALAPPDATA")
+            .filter(|value| Path::new(value).is_absolute())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join("AppData").join("Local"));
+    }
+    #[cfg(not(windows))]
+    {
+        xdg("XDG_DATA_HOME", &[".local", "share"])
+    }
 }
 pub fn config_file() -> PathBuf {
     config_home().join("larp-launcher").join("config.json")
@@ -178,7 +195,14 @@ pub fn versions_dir_for(neo: bool) -> PathBuf {
     versions_dir().join(if neo { "neo" } else { "regular" })
 }
 pub fn cache_dir() -> PathBuf {
-    xdg("XDG_CACHE_HOME", &[".cache"]).join("larp-launcher")
+    #[cfg(windows)]
+    {
+        data_home().join("larp-launcher").join("cache")
+    }
+    #[cfg(not(windows))]
+    {
+        xdg("XDG_CACHE_HOME", &[".cache"]).join("larp-launcher")
+    }
 }
 pub fn releases_cache() -> PathBuf {
     cache_dir().join("releases.json")
@@ -210,6 +234,31 @@ pub fn write_json<T: Serialize>(path: &Path, data: &T) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+/// Older Windows launcher builds incorrectly used the Linux-style
+/// `%USERPROFILE%\\.local\\share` and `%USERPROFILE%\\.config` folders.
+/// Move those folders to the native Windows locations when possible. If a
+/// move is not possible, version discovery still checks the legacy location.
+#[cfg(windows)]
+fn migrate_windows_legacy_paths() {
+    let old_data = home().join(".local").join("share").join("larp-launcher");
+    let new_data = data_home().join("larp-launcher");
+    if old_data.is_dir() && !new_data.exists() {
+        if let Some(parent) = new_data.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::rename(&old_data, &new_data);
+    }
+
+    let old_config = home().join(".config").join("larp-launcher");
+    let new_config = config_home().join("larp-launcher");
+    if old_config.is_dir() && !new_config.exists() {
+        if let Some(parent) = new_config.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::rename(old_config, new_config);
+    }
+}
+
 // ------------------------------------------------------------------ config
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -226,6 +275,8 @@ pub struct Config {
     pub minimize_on_play: bool,
     pub mfg_enabled: bool,
     pub mfg_dll_path: String,
+    pub streamline_enabled: bool,
+    pub optiscaler_enabled: bool,
     pub neo_enabled: bool,
     pub neo_repo: String,
     pub log_level: String,
@@ -245,6 +296,8 @@ impl Default for Config {
             minimize_on_play: false,
             mfg_enabled: false,
             mfg_dll_path: String::new(),
+            streamline_enabled: false,
+            optiscaler_enabled: false,
             neo_enabled: false,
             neo_repo: DEFAULT_NEO_REPO.into(),
             log_level: "info".into(),
@@ -254,6 +307,8 @@ impl Default for Config {
 }
 
 pub fn load_config() -> Config {
+    #[cfg(windows)]
+    migrate_windows_legacy_paths();
     let mut cfg: Config = fs::read_to_string(config_file())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -932,6 +987,20 @@ pub fn installed_versions_for(neo: bool) -> Vec<Installed> {
         // Versions installed by launcher 2.0.0 and earlier lived directly here.
         dirs.push(versions_dir());
     }
+    #[cfg(windows)]
+    {
+        // Keep discovering installations if the automatic migration could not
+        // move the old Linux-style folder (for example, due to permissions).
+        let legacy_root = home()
+            .join(".local")
+            .join("share")
+            .join("larp-launcher")
+            .join("versions");
+        dirs.push(legacy_root.join(if neo { "neo" } else { "regular" }));
+        if !neo {
+            dirs.push(legacy_root);
+        }
+    }
     for base in dirs {
         let Ok(rd) = fs::read_dir(base) else { continue };
         for e in rd.flatten() {
@@ -988,15 +1057,28 @@ pub fn installed_versions() -> Vec<Installed> {
 
 pub fn cleanup_partials() {
     for variant in [false, true] {
-        let Ok(rd) = fs::read_dir(versions_dir_for(variant)) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".zip.part") && name.starts_with('.') {
-                let _ = fs::remove_file(e.path());
-            } else if name.ends_with(".staging") && name.starts_with('.') {
-                let _ = fs::remove_dir_all(e.path());
+        #[cfg(windows)]
+        let mut dirs = vec![versions_dir_for(variant)];
+        #[cfg(not(windows))]
+        let dirs = vec![versions_dir_for(variant)];
+        #[cfg(windows)]
+        dirs.push(
+            home()
+                .join(".local")
+                .join("share")
+                .join("larp-launcher")
+                .join("versions")
+                .join(if variant { "neo" } else { "regular" }),
+        );
+        for base in dirs {
+            let Ok(rd) = fs::read_dir(base) else { continue };
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".zip.part") && name.starts_with('.') {
+                    let _ = fs::remove_file(e.path());
+                } else if name.ends_with(".staging") && name.starts_with('.') {
+                    let _ = fs::remove_dir_all(e.path());
+                }
             }
         }
     }
@@ -1004,6 +1086,7 @@ pub fn cleanup_partials() {
 
 // ------------------------------------------------------------------ installing
 
+#[derive(Debug)]
 pub enum InstallError {
     Cancelled,
     Failed(String),
@@ -1143,6 +1226,495 @@ fn download(
     if !asset.sha256.is_empty() && format!("{:x}", hasher.finalize()) != asset.sha256 {
         return Err("The downloaded file does not match GitHub's checksum. Try again.".into());
     }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ optional Windows integrations
+
+/// Optional third-party integrations that can be installed into a regular
+/// Windows LARP build. These are deliberately opt-in: the launcher never
+/// bundles these DLLs in its own release archive.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IntegrationSelection {
+    pub streamline: bool,
+    pub optiscaler: bool,
+    pub mfg_unlocker: bool,
+}
+
+impl IntegrationSelection {
+    pub fn any(self) -> bool {
+        self.streamline || self.optiscaler || self.mfg_unlocker
+    }
+}
+
+const STREAMLINE_REPO: &str = "NVIDIA-RTX/Streamline";
+const OPTISCALER_REPO: &str = "optiscaler/OptiScaler";
+const MFG_UNLOCKER_REPO: &str = "dashdogy/MFG-Unlocker";
+
+fn latest_integration_asset(
+    repo: &str,
+    description: &str,
+    matches: fn(&str) -> bool,
+) -> Result<Asset, InstallError> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let response = github_auth(
+        agent()
+            .get(&url)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28"),
+    )
+    .call()
+    .map_err(|e| InstallError::Failed(http_error(e, description)))?;
+    let release: serde_json::Value = response.into_json().map_err(|e| {
+        InstallError::Failed(format!("Could not read the {description} metadata ({e})."))
+    })?;
+    release["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|asset| {
+            let name = asset["name"].as_str()?.to_ascii_lowercase();
+            matches(&name).then(|| parse_asset(asset))
+        })
+        .find(|asset| !asset.url.is_empty())
+        .ok_or_else(|| {
+            InstallError::Failed(format!(
+                "The latest {description} release has no supported archive."
+            ))
+        })
+}
+
+fn is_streamline_archive(name: &str) -> bool {
+    name.contains("streamline-sdk")
+        && name.ends_with(".zip")
+        && !name.contains("aarch64")
+        && !name.contains("arm64ec")
+}
+
+fn is_optiscaler_archive(name: &str) -> bool {
+    name.contains("optiscaler") && name.ends_with(".7z")
+}
+
+fn is_mfg_archive(name: &str) -> bool {
+    name.contains("mfgunlocker") && name.ends_with(".zip")
+}
+
+fn backup_existing(target: &Path, root: &Path, backup_root: &Path) -> Result<(), InstallError> {
+    if target.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    let relative = target
+        .strip_prefix(root)
+        .map_err(|_| "Could not calculate the integration backup path.")?;
+    let backup = backup_root.join(relative);
+    if let Some(parent) = backup.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if backup.symlink_metadata().is_ok() {
+        if backup.is_dir() {
+            fs::remove_dir_all(&backup)?;
+        } else {
+            fs::remove_file(&backup)?;
+        }
+    }
+    fs::rename(target, backup)?;
+    Ok(())
+}
+
+fn copy_file_replace(
+    source: &Path,
+    target: &Path,
+    root: &Path,
+    backup_root: &Path,
+    progress: Progress,
+    stage: &str,
+) -> Result<(), InstallError> {
+    let Some(parent) = target.parent() else {
+        return Err("The integration target has no parent folder.".into());
+    };
+    fs::create_dir_all(parent)?;
+    backup_existing(target, root, backup_root)?;
+    fs::copy(source, target)?;
+    let size = source.metadata().map(|m| m.len()).unwrap_or(0);
+    progress(stage, size, size);
+    Ok(())
+}
+
+fn find_named_file(root: &Path, wanted: &str) -> Option<PathBuf> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file_type = entry.file_type().ok()?;
+            if file_type.is_dir() {
+                pending.push(path);
+            } else if file_type.is_file()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(wanted)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn find_named_dir(root: &Path, wanted: &str) -> Option<PathBuf> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = fs::read_dir(&dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file_type = entry.file_type().ok()?;
+            if file_type.is_dir() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(wanted)
+                {
+                    return Some(path);
+                }
+                pending.push(path);
+            }
+        }
+    }
+    None
+}
+
+fn find_zip_file(zip_path: &Path, wanted: &str) -> Result<usize, InstallError> {
+    let mut archive = zip::ZipArchive::new(File::open(zip_path)?)
+        .map_err(|e| format!("The downloaded integration archive is not a valid ZIP ({e})."))?;
+    let mut fallback = None;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|e| format!("Could not read the integration archive ({e})."))?;
+        if entry.is_file()
+            && entry.enclosed_name().is_some_and(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(wanted))
+            })
+        {
+            let path = entry
+                .enclosed_name()
+                .map(|path| path.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            // Streamline archives also contain development and artifact copies
+            // of the same DLLs. Prefer the production bin/x64 copy.
+            if !path.contains("development")
+                && !path.contains("develop_")
+                && !path.contains("debug")
+                && !path.contains("_artifacts/")
+            {
+                return Ok(index);
+            }
+            fallback.get_or_insert(index);
+        }
+    }
+    fallback.ok_or_else(|| format!("The integration archive is missing {wanted}.").into())
+}
+
+fn copy_zip_file(
+    archive_path: &Path,
+    wanted: &str,
+    target: &Path,
+    root: &Path,
+    backup_root: &Path,
+    progress: Progress,
+    stage: &str,
+) -> Result<(), InstallError> {
+    let index = find_zip_file(archive_path, wanted)?;
+    let mut archive = zip::ZipArchive::new(File::open(archive_path)?)
+        .map_err(|e| format!("The downloaded integration archive is not a valid ZIP ({e})."))?;
+    let mut entry = archive
+        .by_index(index)
+        .map_err(|e| format!("Could not read {wanted} from the integration archive ({e})."))?;
+    let size = entry.size();
+    let Some(parent) = target.parent() else {
+        return Err("The integration target has no parent folder.".into());
+    };
+    fs::create_dir_all(parent)?;
+    backup_existing(target, root, backup_root)?;
+    let mut output = File::create(target)?;
+    io::copy(&mut entry, &mut output)?;
+    progress(stage, size, size);
+    Ok(())
+}
+
+fn extract_optiscaler(
+    archive: &Path,
+    destination: &Path,
+    cancel: &AtomicBool,
+    progress: Progress,
+) -> Result<(), InstallError> {
+    check_cancel(cancel)?;
+    progress(
+        "Extracting OptiScaler",
+        0,
+        archive.metadata().map(|m| m.len()).unwrap_or(0),
+    );
+    sevenz_rust::decompress_file(archive, destination)
+        .map_err(|e| format!("Could not extract the OptiScaler archive ({e})."))?;
+    check_cancel(cancel)?;
+    progress("Extracting OptiScaler", 1, 1);
+    Ok(())
+}
+
+fn install_streamline(
+    archive: &Path,
+    root: &Path,
+    backup_root: &Path,
+    progress: Progress,
+) -> Result<(), InstallError> {
+    let destination = root.join("bin").join("streamline");
+    for name in [
+        "sl.interposer.dll",
+        "sl.common.dll",
+        "sl.dlss_g.dll",
+        "sl.reflex.dll",
+        "sl.pcl.dll",
+    ] {
+        copy_zip_file(
+            archive,
+            name,
+            &destination.join(name),
+            root,
+            backup_root,
+            progress,
+            "Installing Streamline",
+        )?;
+    }
+    // Some Streamline releases ship the DLSS-G bridge alongside the runtime;
+    // copy it when present, but do not reject a release that does not include it.
+    if let Ok(index) = find_zip_file(archive, "nvngx_dlssg.dll") {
+        let mut zip = zip::ZipArchive::new(File::open(archive)?)
+            .map_err(|e| format!("The Streamline archive is not a valid ZIP ({e})."))?;
+        let mut entry = zip.by_index(index).map_err(|e| e.to_string())?;
+        let target = destination.join("nvngx_dlssg.dll");
+        let size = entry.size();
+        fs::create_dir_all(&destination)?;
+        backup_existing(&target, root, backup_root)?;
+        let mut output = File::create(target)?;
+        io::copy(&mut entry, &mut output)?;
+        progress("Installing Streamline", size, size);
+    }
+    Ok(())
+}
+
+fn install_optiscaler(
+    archive: &Path,
+    root: &Path,
+    backup_root: &Path,
+    cancel: &AtomicBool,
+    progress: Progress,
+) -> Result<(), InstallError> {
+    let extracted = std::env::temp_dir().join(format!(
+        "larp-launcher-optiscaler-{}-{}",
+        now_secs(),
+        std::process::id()
+    ));
+    let result = (|| -> Result<(), InstallError> {
+        let _ = fs::remove_dir_all(&extracted);
+        fs::create_dir_all(&extracted)?;
+        extract_optiscaler(archive, &extracted, cancel, progress)?;
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin)?;
+        let dll = find_named_file(&extracted, "OptiScaler.dll")
+            .ok_or("The OptiScaler archive is missing OptiScaler.dll.")?;
+        copy_file_replace(
+            &dll,
+            &bin.join("dxgi.dll"),
+            root,
+            backup_root,
+            progress,
+            "Installing OptiScaler",
+        )?;
+        for name in [
+            "libxess_fg.dll",
+            "libxell.dll",
+            "libxess.dll",
+            "libxess_dx11.dll",
+        ] {
+            if let Some(source) = find_named_file(&extracted, name) {
+                copy_file_replace(
+                    &source,
+                    &bin.join(name),
+                    root,
+                    backup_root,
+                    progress,
+                    "Installing OptiScaler",
+                )?;
+            }
+        }
+        // Keep the user's existing OptiScaler.ini; it contains tuning that
+        // should survive an integration update.
+        let ini = bin.join("OptiScaler.ini");
+        if !ini.is_file() {
+            if let Some(source) = find_named_file(&extracted, "OptiScaler.ini") {
+                copy_file_replace(
+                    &source,
+                    &ini,
+                    root,
+                    backup_root,
+                    progress,
+                    "Installing OptiScaler",
+                )?;
+            }
+        }
+        for name in ["D3D12_Optiscaler", "Licenses"] {
+            if let Some(source) = find_named_dir(&extracted, name) {
+                let target = bin.join(name);
+                backup_existing(&target, root, backup_root)?;
+                let mut done = 0;
+                let total = dir_size(&source);
+                copy_tree(&source, &target, &mut done, total, progress, cancel)?;
+            }
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&extracted);
+    result
+}
+
+fn install_mfg_unlocker(
+    archive: &Path,
+    root: &Path,
+    backup_root: &Path,
+    progress: Progress,
+) -> Result<(), InstallError> {
+    copy_zip_file(
+        archive,
+        "MFGUnlocker.dll",
+        &root.join("bin").join("winmm.dll"),
+        root,
+        backup_root,
+        progress,
+        "Installing MFG Unlocker",
+    )
+}
+
+/// Installs selected integrations from the latest official GitHub release of
+/// each project. Existing files are moved to a timestamped backup folder
+/// before replacement. The caller should only expose this on Windows.
+pub fn install_integrations(
+    root: &Path,
+    selection: IntegrationSelection,
+    progress: Progress,
+    cancel: &AtomicBool,
+) -> Result<(), InstallError> {
+    if !selection.any() {
+        return Err("Select at least one integration first.".into());
+    }
+    let temp = std::env::temp_dir().join(format!(
+        "larp-launcher-integrations-{}-{}",
+        now_secs(),
+        std::process::id()
+    ));
+    let result = (|| -> Result<(), InstallError> {
+        fs::create_dir_all(&temp)?;
+        fs::create_dir_all(root)?;
+        let mut downloads: Vec<(&str, Asset, PathBuf)> = Vec::new();
+        if selection.streamline {
+            downloads.push((
+                "Streamline",
+                latest_integration_asset(STREAMLINE_REPO, "Streamline", is_streamline_archive)?,
+                temp.join("streamline.zip"),
+            ));
+        }
+        if selection.optiscaler {
+            downloads.push((
+                "OptiScaler",
+                latest_integration_asset(OPTISCALER_REPO, "OptiScaler", is_optiscaler_archive)?,
+                temp.join("optiscaler.7z"),
+            ));
+        }
+        if selection.mfg_unlocker {
+            downloads.push((
+                "MFG Unlocker",
+                latest_integration_asset(MFG_UNLOCKER_REPO, "MFG Unlocker", is_mfg_archive)?,
+                temp.join("mfg-unlocker.zip"),
+            ));
+        }
+        for (name, asset, path) in &downloads {
+            check_cancel(cancel)?;
+            progress(&format!("Downloading {name}"), 0, asset.size);
+            download(asset, path, progress, cancel)?;
+        }
+        let backup_root = root.join(".larp-launcher-backup").join(format!(
+            "integrations-{}-{}",
+            now_secs(),
+            std::process::id()
+        ));
+        fs::create_dir_all(&backup_root)?;
+        for (name, _asset, path) in &downloads {
+            check_cancel(cancel)?;
+            match *name {
+                "Streamline" => install_streamline(path, root, &backup_root, progress)?,
+                "OptiScaler" => install_optiscaler(path, root, &backup_root, cancel, progress)?,
+                "MFG Unlocker" => install_mfg_unlocker(path, root, &backup_root, progress)?,
+                _ => return Err(format!("Unknown integration: {name}.").into()),
+            }
+        }
+        sync_windows_integrations(root, selection)?;
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&temp);
+    result
+}
+
+/// Writes only the launcher's managed block, leaving user.env lines outside
+/// that block untouched. The LARP Windows scripts read this file on launch.
+pub fn sync_windows_integrations(
+    root: &Path,
+    selection: IntegrationSelection,
+) -> Result<(), InstallError> {
+    let path = root.join("user.env");
+    let existing = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let mut lines = Vec::new();
+    let mut managed = false;
+    for line in existing.lines() {
+        let marker = line.trim();
+        if marker == "# BEGIN LARP LAUNCHER INTEGRATIONS" {
+            managed = true;
+            continue;
+        }
+        if marker == "# END LARP LAUNCHER INTEGRATIONS" {
+            managed = false;
+            continue;
+        }
+        if !managed {
+            lines.push(line.to_string());
+        }
+    }
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    let mut managed_lines = vec!["# BEGIN LARP LAUNCHER INTEGRATIONS".to_string()];
+    if selection.streamline {
+        managed_lines.push("LARP_FG_BACKEND=streamline".into());
+    }
+    if selection.mfg_unlocker {
+        managed_lines.push("LARP_MFG_UNLOCKER=1".into());
+    }
+    managed_lines.push("# END LARP LAUNCHER INTEGRATIONS".into());
+    if selection.any() {
+        lines.extend(managed_lines);
+    }
+    let mut output = lines.join("\n");
+    if !output.is_empty() {
+        output.push('\n');
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, output)?;
     Ok(())
 }
 
@@ -1851,9 +2423,9 @@ mod tests {
             Path::new(r"C:\Program Files\Larp City\series-x.cmd"),
             &[r"C:\Games\Game\game_scarlett_master.exe".into()],
         );
-        assert_eq!(windows_cmd[1..4], ["/D", "/S", "/C"]);
-        assert!(windows_cmd[4].contains(r#""C:\Program Files\Larp City\series-x.cmd"#));
-        assert!(windows_cmd[4].contains(r#""C:\Games\Game\game_scarlett_master.exe"#));
+        assert_eq!(windows_cmd[1..5], ["/D", "/S", "/C", "call"]);
+        assert_eq!(windows_cmd[5], r"C:\Program Files\Larp City\series-x.cmd");
+        assert_eq!(windows_cmd[6], r"C:\Games\Game\game_scarlett_master.exe");
         assert_eq!(fmt_date("2026-12-07T17:31:00Z"), "07 Dec 2026");
         assert_eq!(fmt_size(133_537_186), "127 MB");
         assert!(
@@ -1873,6 +2445,43 @@ mod tests {
             clean_notes("> [!WARNING]\n> - hi **x**"),
             "Warning:\n• hi x"
         );
+    }
+
+    #[test]
+    fn integration_env_keeps_user_lines_and_replaces_managed_block() {
+        let root = std::env::temp_dir().join(format!(
+            "larp-integration-env-test-{}-{}",
+            now_secs(),
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("user.env"),
+            "CUSTOM_SETTING=keep\n# BEGIN LARP LAUNCHER INTEGRATIONS\nOLD=1\n# END LARP LAUNCHER INTEGRATIONS\n",
+        )
+        .unwrap();
+
+        sync_windows_integrations(
+            &root,
+            IntegrationSelection {
+                streamline: true,
+                optiscaler: false,
+                mfg_unlocker: true,
+            },
+        )
+        .unwrap();
+        let enabled = fs::read_to_string(root.join("user.env")).unwrap();
+        assert!(enabled.contains("CUSTOM_SETTING=keep"));
+        assert!(enabled.contains("LARP_FG_BACKEND=streamline"));
+        assert!(enabled.contains("LARP_MFG_UNLOCKER=1"));
+        assert!(!enabled.contains("OLD=1"));
+
+        sync_windows_integrations(&root, IntegrationSelection::default()).unwrap();
+        let disabled = fs::read_to_string(root.join("user.env")).unwrap();
+        assert!(disabled.contains("CUSTOM_SETTING=keep"));
+        assert!(!disabled.contains("LARP_FG_BACKEND"));
+        assert!(!disabled.contains("LARP_MFG_UNLOCKER"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

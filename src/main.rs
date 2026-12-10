@@ -60,6 +60,7 @@ enum Msg {
     LauncherCheck(Result<Option<LauncherUpdate>, String>),
     LauncherUpdated(Result<(), String>),
     InstallDone(String, Result<(), Option<String>>),
+    IntegrationsDone(Result<(), Option<String>>),
     Log(String),
     ProcExit {
         id: u64,
@@ -83,6 +84,7 @@ enum Act {
     RunSetup(bool),
     Refresh,
     Install,
+    InstallIntegrations,
     CancelInstall,
     UseVersion(String),
     Uninstall(String),
@@ -891,6 +893,27 @@ impl App {
                     }
                 }
             }
+            Msg::IntegrationsDone(res) => {
+                self.job = None;
+                match res {
+                    Ok(()) => {
+                        self.log_line("[launcher] Optional integrations installed and enabled.\n");
+                        self.alert(
+                            "Integrations installed",
+                            "The selected Streamline, OptiScaler, and/or MFG Unlocker files are ready for the next Windows launch. Existing files were backed up under .larp-launcher-backup.",
+                        );
+                    }
+                    Err(None) => {
+                        self.log_line("[launcher] Optional integration install cancelled.\n")
+                    }
+                    Err(Some(error)) => {
+                        self.log_line(&format!(
+                            "[launcher] Optional integration install failed: {error}\n"
+                        ));
+                        self.alert("Integration install failed", error);
+                    }
+                }
+            }
             Msg::Log(s) => self.log_line(&s),
             Msg::ProcExit { id, code, signal } => {
                 if self.running.as_ref().map(|r| r.id) != Some(id) {
@@ -1057,6 +1080,105 @@ impl App {
             let _ = tx.send(Msg::InstallDone(rel.tag.clone(), res));
             ctx.request_repaint();
         });
+    }
+
+    fn integration_selection(&self) -> IntegrationSelection {
+        IntegrationSelection {
+            streamline: self.cfg.streamline_enabled,
+            optiscaler: self.cfg.optiscaler_enabled,
+            mfg_unlocker: self.cfg.mfg_enabled,
+        }
+    }
+
+    fn start_integration_install(&mut self) {
+        if !cfg!(windows) {
+            self.alert(
+                "Windows only",
+                "Streamline, OptiScaler, and MFG Unlocker integration is available in the Windows build.",
+            );
+            return;
+        }
+        if self.is_neo() {
+            self.alert(
+                "Regular LARP only",
+                "These integrations target the regular Windows LARP package. Neo uses its own native build and DLL layout.",
+            );
+            return;
+        }
+        if self.running.is_some() {
+            self.alert(
+                "Game is running",
+                "Stop the game before installing or updating optional integrations.",
+            );
+            return;
+        }
+        if self.job.is_some() {
+            return;
+        }
+        let Some(inst) = self.installed_by_tag(&self.cfg.selected_version).cloned() else {
+            self.alert(
+                "No version selected",
+                "Install and select a regular Windows LARP version first.",
+            );
+            return;
+        };
+        let selection = self.integration_selection();
+        if !selection.any() {
+            self.alert(
+                "Select an integration",
+                "Enable Streamline, OptiScaler, or MFG Unlocker first.",
+            );
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Mutex::new(("Starting".to_string(), 0u64, 0u64)));
+        self.job = Some(InstallJob {
+            tag: "optional integrations".into(),
+            cancel: cancel.clone(),
+            progress: progress.clone(),
+        });
+        self.log_line(&format!(
+            "[launcher] Installing optional integrations into {}.\n",
+            inst.root_dir.display()
+        ));
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let report = |stage: &str, done: u64, total: u64| {
+                if let Ok(mut current) = progress.lock() {
+                    *current = (stage.to_string(), done, total);
+                }
+            };
+            let result = match install_integrations(&inst.root_dir, selection, &report, &cancel) {
+                Ok(()) => Ok(()),
+                Err(InstallError::Cancelled) => Err(None),
+                Err(InstallError::Failed(error)) => Err(Some(error)),
+            };
+            let _ = tx.send(Msg::IntegrationsDone(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn sync_integration_settings(&mut self, root: &std::path::Path) -> bool {
+        if !cfg!(windows) || self.is_neo() {
+            return true;
+        }
+        match sync_windows_integrations(root, self.integration_selection()) {
+            Ok(()) => true,
+            Err(InstallError::Cancelled) => {
+                self.alert(
+                    "Could not save integration settings",
+                    "The integration settings update was cancelled.\n\nThe game was not started.",
+                );
+                false
+            }
+            Err(InstallError::Failed(error)) => {
+                self.alert(
+                    "Could not save integration settings",
+                    format!("{}\n\nThe game was not started.", error),
+                );
+                false
+            }
+        }
     }
 
     fn install_mfg(&mut self) {
@@ -1255,6 +1377,9 @@ impl App {
                 "[launcher] Windows game folder: {}\n",
                 game_dir.display()
             ));
+            if !self.sync_integration_settings(&inst.root_dir) {
+                return;
+            }
         }
         let mut cmd = if cfg!(windows) {
             windows_script_command(&script, &[])
@@ -1532,6 +1657,7 @@ impl App {
             Act::RunSetup(c) => self.run_setup(c),
             Act::Refresh => self.refresh_releases(),
             Act::Install => self.start_install(),
+            Act::InstallIntegrations => self.start_integration_install(),
             Act::CancelInstall => {
                 if let Some(j) = &self.job {
                     j.cancel.store(true, Ordering::Relaxed);
@@ -2497,6 +2623,31 @@ impl App {
         let can_save = can_edit && self.running.is_none();
         let dirty = self.game_settings_text != self.game_settings_saved_text;
         let is_linux = !cfg!(windows);
+        let integration_root = if cfg!(windows) && !self.is_neo() {
+            self.installed_by_tag(&self.cfg.selected_version)
+                .map(|installed| installed.root_dir.clone())
+        } else {
+            None
+        };
+        let streamline_ready = integration_root.as_ref().is_some_and(|root| {
+            [
+                "sl.interposer.dll",
+                "sl.common.dll",
+                "sl.dlss_g.dll",
+                "sl.reflex.dll",
+                "sl.pcl.dll",
+            ]
+            .iter()
+            .all(|name| root.join("bin").join("streamline").join(name).is_file())
+        });
+        let optiscaler_ready = integration_root
+            .as_ref()
+            .is_some_and(|root| root.join("bin").join("dxgi.dll").is_file());
+        let mfg_ready = integration_root.as_ref().is_some_and(|root| {
+            root.join("bin").join("winmm.dll").is_file()
+                || root.join("mfg").join("MFGUnlocker.dll").is_file()
+                || root.join("mfg").join("winmm.dll").is_file()
+        });
 
         egui::CentralPanel::default().frame(page_frame(18)).show(ctx, |ui| {
             ui.label(RichText::new("Game settings").size(26.0).strong());
@@ -2781,6 +2932,65 @@ impl App {
                             });
                     });
                     });
+
+                    if cfg!(windows) && !self.is_neo() {
+                        ui.add_space(10.0);
+                        egui::Frame::NONE
+                            .fill(PANEL)
+                            .inner_margin(14)
+                            .corner_radius(4)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Optional Windows integrations").size(17.0).strong());
+                                ui.label(muted("Downloads the latest packages from the official GitHub releases, verifies the supplied SHA-256 digest, and backs up replaced files."));
+                                ui.add_space(6.0);
+                                ui.add_enabled_ui(can_edit, |ui| {
+                                    ui.checkbox(&mut self.cfg.streamline_enabled, "Enable NVIDIA Streamline");
+                                    ui.checkbox(&mut self.cfg.optiscaler_enabled, "Enable OptiScaler");
+                                    ui.checkbox(&mut self.cfg.mfg_enabled, "Enable MFG Unlocker");
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    let can_install = integration_root.is_some()
+                                        && self.running.is_none()
+                                        && self.job.is_none()
+                                        && self.integration_selection().any();
+                                    if ui
+                                        .add_enabled(can_install, egui::Button::new("Install / update selected tools"))
+                                        .clicked()
+                                    {
+                                        acts.push(Act::InstallIntegrations);
+                                    }
+                                    if self.job.as_ref().is_some_and(|job| job.tag == "optional integrations") {
+                                        ui.label(muted("Installing…"));
+                                        if button(ui, "Cancel").clicked() {
+                                            acts.push(Act::CancelInstall);
+                                        }
+                                    }
+                                });
+                                if integration_root.is_none() {
+                                    ui.label(RichText::new("Install and select a regular Windows LARP version first.").color(WARN));
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(if streamline_ready {
+                                        RichText::new("Streamline ready").color(OK)
+                                    } else {
+                                        RichText::new("Streamline not installed").color(MUTED)
+                                    });
+                                    ui.label("•");
+                                    ui.label(if optiscaler_ready {
+                                        RichText::new("OptiScaler ready").color(OK)
+                                    } else {
+                                        RichText::new("OptiScaler not installed").color(MUTED)
+                                    });
+                                    ui.label("•");
+                                    ui.label(if mfg_ready {
+                                        RichText::new("MFG Unlocker ready").color(OK)
+                                    } else {
+                                        RichText::new("MFG Unlocker not installed").color(MUTED)
+                                    });
+                                });
+                                ui.label(RichText::new("OptiScaler and MFG Unlocker are third-party mods. Do not use them with online or anti-cheat games; test one change at a time.").color(WARN).size(12.5));
+                            });
+                    }
 
                     ui.add_space(10.0);
                     ui.add_enabled_ui(can_edit, |ui| {

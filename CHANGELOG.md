@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.4.0 - 2026-12-10
+
+### Added
+
+- Optional Windows Game settings installer for Streamline, OptiScaler, and MFG Unlocker.
+- Official-release downloads with GitHub SHA-256 verification when a release supplies a digest.
+- Backups under `.larp-launcher-backup` before integration DLLs are replaced.
+- Managed `user.env` toggles for `LARP_FG_BACKEND=streamline` and `LARP_MFG_UNLOCKER=1`.
+
+### Fixed
+
+- Fixed Windows batch launch commands receiving an extra pair of quotes, which caused `series-s.cmd` and `series-x.cmd` to fail immediately with exit code 1.
+- Windows launcher data now uses `%LOCALAPPDATA%` instead of the Linux-style `.local/share` path, with automatic migration of existing launcher data when possible.
+- Fixed Windows batch invocation so `cmd.exe` receives the script path without literal backslash-quote characters.
+
 ## 2.3.4 - 2026-12-10
 
 ### Fixed

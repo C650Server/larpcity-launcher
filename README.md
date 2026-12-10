@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **2.3.4**
+Current release: **2.4.0**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -11,6 +11,8 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - Native Windows launching without Proton.
 - Linux Proton discovery and setup support.
 - Built-in guides for NVIDIA Streamline, MFG Unlocker, and OptiScaler/OptiFiner.
+- Optional Windows integration installer for Streamline, OptiScaler, and MFG Unlocker from their
+  official GitHub releases, with digest verification, backups, and per-tool Game settings toggles.
 - User-provided MFG DLL installation into the selected Windows build.
 - Cross-platform save manager with ZIP import/export and numeric save-name preservation.
 - Dedicated Game settings editor for Windows `options.ini` and Linux `~/.config/larp/linux.env`.
@@ -23,7 +25,19 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
   `LarpNeo` version store and launch commands.
 - In-launcher update checks and one-click updates for the launcher itself.
 
-The launcher does not bundle or download third-party Streamline, MFG Unlocker, or OptiScaler DLLs. Bring your own files and follow their licenses.
+The launcher does not bundle third-party DLLs. On Windows, **Game settings → Optional Windows
+integrations** can download and install a selected tool only after you enable it and press
+**Install / update selected tools**. Downloads are taken from the official project repositories,
+and a SHA-256 digest is checked when GitHub supplies one. Existing files are moved to
+`<Larp build>/.larp-launcher-backup/` before replacement. The launcher writes only its managed
+integration block to `user.env`, preserving other user settings.
+
+The supported upstream release pages are [NVIDIA Streamline](https://github.com/NVIDIA-RTX/Streamline/releases),
+[OptiScaler](https://github.com/optiscaler/OptiScaler/releases), and
+[MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker/releases). OptiScaler and MFG Unlocker
+are third-party modifications: do not use them with online or anti-cheat games, and test one
+integration at a time. The installer targets regular Windows LARP builds only; Neo and Linux are
+not modified by it.
 
 ## Launcher updates
 
@@ -53,6 +67,9 @@ its own `LarpNeo` folder; it does not replace a regular `Larp` install.
 Use **Settings → Export settings** to write `config-export.json` in the launcher data folder,
 or **Import settings…** to restore a JSON settings file. The export contains launcher paths,
 the active release channel, and log preferences, but never includes game files or third-party DLLs.
+On Windows the launcher data is stored in `%LOCALAPPDATA%\\larp-launcher` and configuration in
+`%APPDATA%\\larp-launcher`; older `.local\\share` and `.config` launcher folders are migrated
+automatically when possible.
 
 ## Save manager
 
@@ -100,7 +117,12 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ## Windows frame generation
 
-Open **Settings → Guides** for the current instructions. In short, personal settings belong in `Larp\\user.ps1` or `user.env`. The launcher can copy a user-selected `MFGUnlocker.dll` or `winmm.dll` into the selected version's `Larp\\mfg` directory and enable `LARP_MFG_UNLOCKER=1`.
+Open **Game settings → Optional Windows integrations** for the guided installer, or **Settings → Guides**
+for the manual instructions. The installer places Streamline DLLs in `Larp\\bin\\streamline`,
+OptiScaler as `Larp\\bin\\dxgi.dll`, and MFG Unlocker as `Larp\\bin\\winmm.dll`. It enables
+`LARP_FG_BACKEND=streamline` and/or `LARP_MFG_UNLOCKER=1` in the managed `user.env` block.
+The manual Settings flow can still copy a user-selected `MFGUnlocker.dll` or `winmm.dll` into
+the selected version's `Larp\\mfg` directory.
 
 ## License
 
