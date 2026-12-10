@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.1 - 2026-12-10
+
+### Changed
+
+- Regular releases now use `https://git.gtahub.st/gamingwithhomie69/larpcity`.
+- Neo releases now use `https://git.gtahub.st/gamingwithhomie69/larpcity-neo-full`.
+- Release fetching supports GitHub and Forgejo/Gitea repository APIs.
+
 ## 2.2.0 - 2026-12-09
 
 ### Added

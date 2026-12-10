@@ -13,7 +13,8 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DEFAULT_REPO: &str = "larpcity/larp";
+pub const DEFAULT_REPO: &str = "https://git.gtahub.st/gamingwithhomie69/larpcity";
+pub const DEFAULT_NEO_REPO: &str = "https://git.gtahub.st/gamingwithhomie69/larpcity-neo-full";
 pub const GAME_EXE_NAME: &str = "game_scarlett_master.exe";
 
 #[derive(Clone, Debug, Default)]
@@ -222,7 +223,7 @@ impl Default for Config {
             mfg_enabled: false,
             mfg_dll_path: String::new(),
             neo_enabled: false,
-            neo_repo: "larpcity/larpcity-neo".into(),
+            neo_repo: DEFAULT_NEO_REPO.into(),
             log_level: "info".into(),
             log_to_file: true,
         }
@@ -241,7 +242,7 @@ pub fn load_config() -> Config {
         cfg.repo = DEFAULT_REPO.into();
     }
     if cfg.neo_repo.trim().is_empty() {
-        cfg.neo_repo = "larpcity/larpcity-neo".into();
+        cfg.neo_repo = DEFAULT_NEO_REPO.into();
     }
     if !matches!(cfg.log_level.as_str(), "quiet" | "info" | "debug") {
         cfg.log_level = "info".into();
@@ -434,7 +435,11 @@ fn parse_asset(a: &serde_json::Value) -> Asset {
     let digest = a["digest"].as_str().unwrap_or("").to_ascii_lowercase();
     Asset {
         name: a["name"].as_str().unwrap_or("").to_string(),
-        url: a["browser_download_url"].as_str().unwrap_or("").to_string(),
+        url: a["browser_download_url"]
+            .as_str()
+            .or_else(|| a["download_url"].as_str())
+            .unwrap_or("")
+            .to_string(),
         size: a["size"].as_u64().unwrap_or(0),
         sha256: digest.strip_prefix("sha256:").unwrap_or("").to_string(),
     }
@@ -556,23 +561,61 @@ fn http_error(e: ureq::Error, what: &str) -> String {
 }
 
 pub fn fetch_releases(repo: &str) -> Result<Vec<Release>, String> {
-    let valid = repo.split('/').count() == 2
-        && repo.split('/').all(|p| {
-            !p.is_empty()
-                && p.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
-        });
-    if !valid {
-        return Err(format!("“{repo}” is not a GitHub owner/repository name."));
-    }
+    let repo = repo.trim().trim_end_matches('/');
+    let (api_base, repo_path, html_base) = if let Some(rest) = repo.strip_prefix("https://") {
+        let (host, path) = rest
+            .split_once('/')
+            .ok_or_else(|| format!("Invalid repository URL: {repo}"))?;
+        if host.is_empty() || path.split('/').filter(|p| !p.is_empty()).count() != 2 {
+            return Err(format!("Invalid repository URL: {repo}"));
+        }
+        (
+            format!("https://{host}/api/v1"),
+            path.trim_matches('/').to_string(),
+            format!("https://{host}"),
+        )
+    } else if let Some(rest) = repo.strip_prefix("http://") {
+        let (host, path) = rest
+            .split_once('/')
+            .ok_or_else(|| format!("Invalid repository URL: {repo}"))?;
+        if host.is_empty() || path.split('/').filter(|p| !p.is_empty()).count() != 2 {
+            return Err(format!("Invalid repository URL: {repo}"));
+        }
+        (
+            format!("http://{host}/api/v1"),
+            path.trim_matches('/').to_string(),
+            format!("http://{host}"),
+        )
+    } else {
+        let valid = repo.split('/').count() == 2
+            && repo.split('/').all(|p| {
+                !p.is_empty()
+                    && p.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+            });
+        if !valid {
+            return Err(format!(
+                "“{repo}” must be an owner/repository name or repository URL."
+            ));
+        }
+        (
+            "https://api.github.com".to_string(),
+            repo.to_string(),
+            "https://github.com".to_string(),
+        )
+    };
     let agent = agent();
     let mut raw: Vec<serde_json::Value> = Vec::new();
     for page in 1..=10 {
-        let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100&page={page}");
-        let mut req = agent
-            .get(&url)
-            .set("Accept", "application/vnd.github+json")
-            .set("X-GitHub-Api-Version", "2022-11-28");
+        let url = if api_base == "https://api.github.com" {
+            format!("{api_base}/repos/{repo_path}/releases?per_page=100&page={page}")
+        } else {
+            format!("{api_base}/repos/{repo_path}/releases?page={page}&limit=100")
+        };
+        let mut req = agent.get(&url).set("Accept", "application/json");
+        if api_base == "https://api.github.com" {
+            req = req.set("X-GitHub-Api-Version", "2022-11-28");
+        }
         if let Ok(t) = std::env::var("GITHUB_TOKEN") {
             if !t.trim().is_empty() {
                 req = req.set("Authorization", &format!("Bearer {}", t.trim()));
@@ -584,14 +627,21 @@ pub fn fetch_releases(repo: &str) -> Result<Vec<Release>, String> {
         let data: serde_json::Value = resp
             .into_json()
             .map_err(|e| format!("Could not read the release list ({e})."))?;
-        let arr = data.as_array().ok_or("GitHub sent an unexpected answer.")?;
+        let arr = data
+            .as_array()
+            .ok_or("The repository server sent an unexpected answer.")?;
         raw.extend(arr.iter().cloned());
         if arr.len() < 100 {
             break;
         }
     }
-    let neo = repo == "larpcity/larpcity-neo";
+    let neo = repo_path.ends_with("/larpcity-neo-full");
     let mut rels: Vec<Release> = raw.iter().filter_map(|r| parse_release(r, neo)).collect();
+    for rel in &mut rels {
+        if rel.url.is_empty() {
+            rel.url = format!("{html_base}/{repo_path}/releases/tag/{}", rel.tag);
+        }
+    }
     rels.sort_by(|a, b| b.published.cmp(&a.published));
     Ok(rels)
 }

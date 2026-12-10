@@ -1913,7 +1913,7 @@ impl App {
                             ui.add(egui::TextEdit::singleline(repo).desired_width(300.0));
                             if button(ui, "Reset").clicked() {
                                 if self.cfg.neo_enabled {
-                                    self.cfg.neo_repo = "larpcity/larpcity-neo".to_string();
+                                    self.cfg.neo_repo = DEFAULT_NEO_REPO.to_string();
                                 } else {
                                     self.cfg.repo = DEFAULT_REPO.to_string();
                                 }
