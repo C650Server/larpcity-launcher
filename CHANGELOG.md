@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.2 - 2026-12-10
+
+### Fixed
+
+- Automatically migrate existing configurations from the old GitHub regular and Neo repositories to the new release server.
+
 ## 2.2.1 - 2026-12-10
 
 ### Changed
