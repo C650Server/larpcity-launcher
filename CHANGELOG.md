@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.3.2 - 2026-12-10
+
+### Changed
+
+- Regular releases now use `https://git.larpcity.xyz/larpcity/larp`.
+- Neo releases now use `https://git.larpcity.xyz/larpcity/larpcity-neo`.
+- Neo repository detection supports the new release server path.
+
+### Added
+
+- Ultrawide output resolution choices: 2560×1080, 3440×1440, 3840×1600, and 5120×1440.
+
 ## 2.3.1 - 2026-12-10
 
 ### Added

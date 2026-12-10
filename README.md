@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **2.3.1**
+Current release: **2.3.2**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -14,7 +14,8 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - User-provided MFG DLL installation into the selected Windows build.
 - Cross-platform save manager with ZIP import/export and numeric save-name preservation.
 - Dedicated Game settings editor for Windows `options.ini` and Linux `~/.config/larp/linux.env`.
-- Common Game settings dropdowns for output resolution, frame rate, upscaling, frame generation,
+- Common Game settings dropdowns for output resolution (including 2560×1080, 3440×1440, 3840×1600,
+  and 5120×1440 ultrawide modes), frame rate, upscaling, frame generation,
   HDR, Reflex, texture detail, and memory budgets.
 - Release notes, logs, version management, update-over-copy installs, and checksum validation.
 - Blue UI theme with persistent settings, JSON import/export, and configurable log level.
@@ -42,7 +43,7 @@ restarts it automatically. No manual browser download is required.
 ## LarpCity Neo
 
 On Windows, enable **Settings → Build channel → Use LarpCity Neo** to switch the Versions
-page to the experimental C++ repository at `https://git.gtahub.st/gamingwithhomie69/larpcity-neo-full`. Neo releases are installed
+page to the experimental C++ repository at `https://git.larpcity.xyz/larpcity/larpcity-neo`. Neo releases are installed
 separately from regular LarpCity versions and launch through their bundled `series-x.cmd` or
 `series-s.cmd` command. Neo is experimental, Windows-only, and should always be installed in
 its own `LarpNeo` folder; it does not replace a regular `Larp` install.
