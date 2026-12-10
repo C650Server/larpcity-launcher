@@ -34,6 +34,7 @@ enum Page {
     Play,
     Versions,
     Settings,
+    GameSettings,
     Guides,
     Logs,
 }
@@ -94,6 +95,9 @@ enum Act {
     OpenVersionsDir,
     OpenUrl(String),
     InstallMfg,
+    ReloadGameSettings,
+    SaveGameSettings,
+    OpenGameSettings,
     ExportConfig,
     ExportSaves,
     ImportSaves,
@@ -142,6 +146,10 @@ struct App {
     umu_found: bool,
     umu_checked: Instant,
     gpu: GpuInfo,
+    game_settings_text: String,
+    game_settings_target: String,
+    game_settings_saved_text: String,
+    game_settings_status: String,
 }
 
 fn now_ms() -> u64 {
@@ -258,6 +266,21 @@ fn muted(text: impl Into<String>) -> RichText {
     RichText::new(text.into()).color(MUTED).size(12.5)
 }
 
+fn setting_entry(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(['#', ';', '[']) {
+        return None;
+    }
+    let (left, right) = trimmed.split_once('=')?;
+    let key = left
+        .trim()
+        .strip_prefix("export ")
+        .unwrap_or(left.trim())
+        .trim();
+    let value = right.split([';', '#']).next()?.trim();
+    (!key.is_empty()).then_some((key, value))
+}
+
 fn guide_card(ui: &mut egui::Ui, title: &str, subtitle: &str, content: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::NONE
         .fill(PANEL)
@@ -316,6 +339,10 @@ impl App {
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
             gpu: detect_gpu(),
+            game_settings_text: String::new(),
+            game_settings_target: String::new(),
+            game_settings_saved_text: String::new(),
+            game_settings_status: String::new(),
         };
         if let Ok(text) = std::fs::read_to_string(releases_cache()) {
             if let Ok(c) = serde_json::from_str::<ReleaseCache>(&text) {
@@ -362,6 +389,252 @@ impl App {
             BLUE
         } else {
             GREEN
+        }
+    }
+
+    /// The platform file that the installed LARP package reads before launch.
+    /// Windows keeps this beside the selected build; Linux keeps it in the
+    /// user's config directory and uses KEY=value lines.
+    fn game_settings_path(&self) -> Option<PathBuf> {
+        if cfg!(windows) {
+            self.installed_by_tag(&self.cfg.selected_version)
+                .map(|installed| installed.root_dir.join("options.ini"))
+        } else {
+            Some(config_home().join("larp").join("linux.env"))
+        }
+    }
+
+    fn game_settings_target(&self) -> String {
+        self.game_settings_path()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "<select an installed LARP version>".into())
+    }
+
+    fn game_setting_value(&self, windows_key: &str, linux_key: &str) -> Option<String> {
+        let wanted = if cfg!(windows) {
+            windows_key
+        } else {
+            linux_key
+        };
+        self.game_settings_text
+            .lines()
+            .rev()
+            .filter_map(setting_entry)
+            .find(|(key, _)| key.eq_ignore_ascii_case(wanted))
+            .map(|(_, value)| value.trim_matches(['"', '\'']).to_string())
+    }
+
+    fn set_game_setting_value(&mut self, windows_key: &str, linux_key: &str, value: &str) {
+        let wanted = if cfg!(windows) {
+            windows_key
+        } else {
+            linux_key
+        };
+        let had_trailing_newline = self.game_settings_text.ends_with('\n');
+        let mut found = false;
+        let mut lines = Vec::new();
+        for line in self.game_settings_text.lines() {
+            let matches =
+                setting_entry(line).is_some_and(|(key, _)| key.eq_ignore_ascii_case(wanted));
+            if !matches {
+                lines.push(line.to_owned());
+                continue;
+            }
+            found = true;
+            if value != "default" {
+                let equals = line.find('=').unwrap_or(line.len());
+                let comment = line[equals + usize::from(equals < line.len())..]
+                    .find([';', '#'])
+                    .map(|at| line[equals + 1 + at..].trim());
+                let mut replaced = format!("{}= {}", &line[..equals].trim_end(), value);
+                if let Some(comment) = comment {
+                    replaced.push(' ');
+                    replaced.push_str(comment);
+                }
+                lines.push(replaced);
+            }
+        }
+        if !found && value != "default" {
+            let line = if cfg!(windows) {
+                format!("{wanted} = {value}")
+            } else {
+                format!("{wanted}={value}")
+            };
+            lines.push(line);
+        }
+        let mut text = lines.join("\n");
+        if had_trailing_newline && !text.is_empty() {
+            text.push('\n');
+        }
+        self.game_settings_text = text;
+    }
+
+    fn game_setting_combo(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &str,
+        label: &str,
+        windows_key: &str,
+        linux_key: &str,
+        choices: &[(&str, &str)],
+    ) {
+        let current = self
+            .game_setting_value(windows_key, linux_key)
+            .unwrap_or_else(|| "default".into());
+        let mut selected = choices
+            .iter()
+            .find(|(value, _)| *value == current)
+            .map(|(value, _)| (*value).to_owned())
+            .unwrap_or_else(|| current.clone());
+        ui.horizontal(|ui| {
+            ui.label(label);
+            egui::ComboBox::from_id_salt(id)
+                .width(190.0)
+                .selected_text(
+                    choices
+                        .iter()
+                        .find(|(value, _)| *value == selected)
+                        .map(|(_, label)| *label)
+                        .unwrap_or(selected.as_str()),
+                )
+                .show_ui(ui, |ui| {
+                    for (value, label) in choices {
+                        ui.selectable_value(&mut selected, (*value).to_owned(), *label);
+                    }
+                });
+        });
+        if selected != current {
+            self.set_game_setting_value(windows_key, linux_key, &selected);
+        }
+    }
+
+    fn extra_env_value(&self, key: &str) -> Option<String> {
+        parse_env(&self.cfg.extra_env)
+            .0
+            .into_iter()
+            .rev()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value)
+    }
+
+    fn remove_extra_env_key(&mut self, key: &str) {
+        let had_trailing_newline = self.cfg.extra_env.ends_with('\n');
+        let lines: Vec<String> = self
+            .cfg
+            .extra_env
+            .lines()
+            .filter(|line| {
+                setting_entry(line).is_none_or(|(name, _)| !name.eq_ignore_ascii_case(key))
+            })
+            .map(str::to_owned)
+            .collect();
+        let mut text = lines.join("\n");
+        if had_trailing_newline && !text.is_empty() {
+            text.push('\n');
+        }
+        self.cfg.extra_env = text;
+    }
+
+    fn configured_game_path(&self) -> String {
+        if !self.cfg.game_path.trim().is_empty() {
+            self.cfg.game_path.trim().to_owned()
+        } else {
+            self.extra_env_value("LARP_GAME_EXE").unwrap_or_default()
+        }
+    }
+
+    fn ensure_game_settings_loaded(&mut self) {
+        let target = self.game_settings_target();
+        if target == self.game_settings_target {
+            return;
+        }
+        self.game_settings_target = target;
+        let Some(path) = self.game_settings_path() else {
+            self.game_settings_text.clear();
+            self.game_settings_saved_text.clear();
+            self.game_settings_status = "Install and select a version to edit options.ini.".into();
+            return;
+        };
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                self.game_settings_text = text.clone();
+                self.game_settings_saved_text = text;
+                self.game_settings_status = format!("Loaded {}.", path.display());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.game_settings_text.clear();
+                self.game_settings_saved_text.clear();
+                self.game_settings_status = format!(
+                    "{} does not exist yet. Save will create it.",
+                    path.display()
+                );
+            }
+            Err(error) => {
+                self.game_settings_text.clear();
+                self.game_settings_saved_text.clear();
+                self.game_settings_status = format!("Could not read {}: {error}", path.display());
+            }
+        }
+    }
+
+    fn reload_game_settings(&mut self) {
+        self.game_settings_target.clear();
+        self.ensure_game_settings_loaded();
+    }
+
+    fn save_game_settings(&mut self) {
+        if self.running.is_some() {
+            self.alert(
+                "Game is running",
+                "Stop the game before saving game settings so the next launch reads the new file.",
+            );
+            return;
+        }
+        self.ensure_game_settings_loaded();
+        let Some(path) = self.game_settings_path() else {
+            self.alert(
+                "No LARP version selected",
+                "Install and select a LARP version before saving options.ini.",
+            );
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                self.alert("Could not create settings folder", error.to_string());
+                return;
+            }
+        }
+        match fs::write(&path, &self.game_settings_text) {
+            Ok(()) => {
+                self.game_settings_saved_text = self.game_settings_text.clone();
+                self.game_settings_status = format!("Saved {}.", path.display());
+                self.log_line(&format!(
+                    "[launcher] Saved game settings to {}.\n",
+                    path.display()
+                ));
+            }
+            Err(error) => self.alert(
+                "Could not save game settings",
+                format!("{}\n\n{error}", path.display()),
+            ),
+        }
+    }
+
+    fn open_game_settings(&mut self) {
+        self.ensure_game_settings_loaded();
+        let Some(path) = self.game_settings_path() else {
+            self.alert(
+                "No LARP version selected",
+                "Install and select a LARP version before opening options.ini.",
+            );
+            return;
+        };
+        if path.is_file() {
+            if !open_with_xdg(&path.to_string_lossy()) {
+                self.alert("Could not open settings file", path.display().to_string());
+            }
+        } else if let Some(parent) = path.parent() {
+            self.open_dir(parent.to_path_buf());
         }
     }
 
@@ -616,12 +889,12 @@ impl App {
             PickTarget::GameDir => (
                 true,
                 format!("Folder with {GAME_EXE_NAME}"),
-                self.cfg.game_path.clone(),
+                self.configured_game_path(),
             ),
             PickTarget::GameFile => (
                 false,
                 "Game executable".to_string(),
-                self.cfg.game_path.clone(),
+                self.configured_game_path(),
             ),
             PickTarget::MfgFile => (
                 false,
@@ -809,7 +1082,7 @@ impl App {
             self.launch_game();
             return;
         }
-        if resolve_game(&self.cfg.game_path).is_none() {
+        if resolve_game(&self.configured_game_path()).is_none() {
             self.page = Page::Settings;
             self.alert(
                 "Choose your game first",
@@ -844,7 +1117,7 @@ impl App {
             }
             return;
         }
-        let Some(game) = resolve_game(&self.cfg.game_path) else {
+        let Some(game) = resolve_game(&self.configured_game_path()) else {
             return;
         };
         let script = if cfg!(windows) {
@@ -1194,6 +1467,9 @@ impl App {
                 self.open_dir(p);
             }
             Act::OpenVersionsDir => self.open_dir(versions_dir_for(self.is_neo())),
+            Act::ReloadGameSettings => self.reload_game_settings(),
+            Act::SaveGameSettings => self.save_game_settings(),
+            Act::OpenGameSettings => self.open_game_settings(),
             Act::ExportConfig => {
                 let path = data_home().join("larp-launcher").join("config-export.json");
                 match write_json(&path, &self.cfg) {
@@ -1246,6 +1522,7 @@ impl App {
                     (Page::Play, "Play"),
                     (Page::Versions, "Versions"),
                     (Page::Settings, "Settings"),
+                    (Page::GameSettings, "Game settings"),
                     (Page::Guides, "Guides"),
                     (Page::Logs, "Logs"),
                 ] {
@@ -1434,7 +1711,7 @@ impl App {
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         ui.label(muted("Game"));
-                        let path = self.cfg.game_path.trim().to_string();
+                        let path = self.configured_game_path();
                         let count = path.chars().count();
                         let (text, color) = if path.is_empty() {
                             ("Not set".to_string(), WARN)
@@ -1715,7 +1992,11 @@ impl App {
                 .collect();
             let selected = self.cfg.selected_version.clone();
             let running_tag = self.running.as_ref().map(|r| r.tag.clone());
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("settings_page_scroll")
+                .max_height(ui.available_height())
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                 for (tag, name, date, from) in rows {
                     egui::Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(14, 10)).corner_radius(4).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1804,7 +2085,12 @@ impl App {
                             }
                         });
                         let path = self.cfg.game_path.trim();
-                        if path.is_empty() {
+                        if path.is_empty() && self.extra_env_value("LARP_GAME_EXE").is_some() {
+                            ui.label(muted(format!(
+                                "Using LARP_GAME_EXE from Environment: {}",
+                                self.extra_env_value("LARP_GAME_EXE").unwrap_or_default()
+                            )));
+                        } else if path.is_empty() {
                             ui.label(muted(format!("Choose the folder that contains {GAME_EXE_NAME}.")));
                         } else if let Some(exe) = resolve_game(path) {
                             ui.label(RichText::new(format!("Found {}", exe.display())).color(OK).size(12.5));
@@ -1882,9 +2168,30 @@ impl App {
                     ui.end_row();
 
                     ui.label("Environment");
+                    let has_saved_proton = !self.cfg.proton_path.trim().is_empty()
+                        || self.extra_env_value("PROTONPATH").is_some();
+                    let has_saved_game_exe = !self.cfg.game_path.trim().is_empty()
+                        || self.extra_env_value("LARP_GAME_EXE").is_some();
                     ui.vertical(|ui| {
                         ui.add(egui::TextEdit::multiline(&mut self.cfg.extra_env).font(TextStyle::Monospace).desired_rows(4).desired_width(560.0));
                         ui.label(muted("One KEY=value per line, passed to larp. Example: LARP_SKIP_INTRO=1"));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(has_saved_proton, egui::Button::new("Delete PROTONPATH"))
+                                .clicked()
+                            {
+                                self.cfg.proton_path.clear();
+                                self.remove_extra_env_key("PROTONPATH");
+                            }
+                            if ui
+                                .add_enabled(has_saved_game_exe, egui::Button::new("Delete LARP_GAME_EXE"))
+                                .clicked()
+                            {
+                                self.cfg.game_path.clear();
+                                self.remove_extra_env_key("LARP_GAME_EXE");
+                            }
+                        });
+                        ui.label(muted("These buttons remove the saved Proton path and game executable from launcher settings and the environment list above."));
                     });
                     ui.end_row();
 
@@ -2006,6 +2313,325 @@ impl App {
             self.rescan_protons();
             self.refresh_releases();
         }
+    }
+
+    fn page_game_settings(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        self.ensure_game_settings_loaded();
+        let path = self.game_settings_path();
+        let path_text = path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "No installed LARP version selected".into());
+        let can_edit = path.is_some();
+        let can_save = can_edit && self.running.is_none();
+        let dirty = self.game_settings_text != self.game_settings_saved_text;
+        let is_linux = !cfg!(windows);
+
+        egui::CentralPanel::default().frame(page_frame(18)).show(ctx, |ui| {
+            ui.label(RichText::new("Game settings").size(26.0).strong());
+            ui.label(muted(if is_linux {
+                "Edit the Linux environment file used by LARP before launch."
+            } else {
+                "Edit options.ini for the selected Windows LARP build."
+            }));
+            ui.add_space(8.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("game_settings_page_scroll")
+                .max_height(ui.available_height())
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Frame::NONE
+                .fill(PANEL)
+                .inner_margin(14)
+                .corner_radius(4)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("File:").strong());
+                        ui.label(RichText::new(path_text.clone()).font(FontId::monospace(13.0)));
+                    });
+                    ui.label(muted(if is_linux {
+                        "Linux path: ~/.config/larp/linux.env (or XDG_CONFIG_HOME/larp/linux.env). Use KEY=value or export KEY=value."
+                    } else {
+                        "Windows path: <selected LARP build folder>\\options.ini. Use key = value lines."
+                    }));
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if button(ui, "Reload").clicked() {
+                            acts.push(Act::ReloadGameSettings);
+                        }
+                        if ui
+                            .add_enabled(can_save, egui::Button::new("Save"))
+                            .clicked()
+                        {
+                            acts.push(Act::SaveGameSettings);
+                        }
+                        if button(ui, "Open file").clicked() {
+                            acts.push(Act::OpenGameSettings);
+                        }
+                        if dirty {
+                            ui.label(RichText::new("Unsaved changes").color(WARN));
+                        } else if self.running.is_some() {
+                            ui.label(muted("Stop the game before saving."));
+                        }
+                    });
+                    if !can_edit {
+                        ui.label(RichText::new("Install and select a version on Versions first.").color(WARN));
+                    }
+                    if !self.game_settings_status.is_empty() {
+                        ui.label(muted(self.game_settings_status.clone()));
+                    }
+                    });
+
+                    ui.add_space(10.0);
+                    egui::Frame::NONE
+                .fill(PANEL)
+                .inner_margin(14)
+                .corner_radius(4)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Common F10 settings").size(17.0).strong());
+                    ui.label(muted("Use the controls below for the most common display, upscaling, HDR, frame-generation, and memory options. Changes are also reflected in the file editor."));
+                    ui.add_space(8.0);
+                    ui.add_enabled_ui(can_edit, |ui| {
+                        egui::Grid::new("game_settings_controls")
+                            .num_columns(2)
+                            .spacing([28.0, 10.0])
+                            .show(ui, |ui| {
+                                self.game_setting_combo(
+                                    ui,
+                                    "game_resolution",
+                                    "Output resolution",
+                                    "resolution",
+                                    "LARP_RESOLUTION",
+                                    &[
+                                        ("default", "Default"),
+                                        ("4k", "4K / 2160p"),
+                                        ("1440p", "1440p"),
+                                        ("1080p", "1080p"),
+                                        ("936p", "936p"),
+                                        ("720p", "720p"),
+                                    ],
+                                );
+                                self.game_setting_combo(
+                                    ui,
+                                    "game_display_mode",
+                                    "Display mode",
+                                    "display_mode",
+                                    "LARP_DISPLAY_MODE",
+                                    &[
+                                        ("default", "Default"),
+                                        ("windowed", "Windowed"),
+                                        ("borderless", "Borderless"),
+                                    ],
+                                );
+                                ui.end_row();
+
+                                self.game_setting_combo(
+                                    ui,
+                                    "game_frame_rate",
+                                    "Frame-rate cap",
+                                    "frame_rate",
+                                    "LARP_FRAME_RATE",
+                                    &[
+                                        ("default", "Default"),
+                                        ("30", "30 FPS"),
+                                        ("40", "40 FPS"),
+                                        ("60", "60 FPS"),
+                                        ("120", "120 FPS"),
+                                        ("144", "144 FPS"),
+                                        ("165", "165 FPS"),
+                                        ("240", "240 FPS"),
+                                    ],
+                                );
+                                self.game_setting_combo(
+                                    ui,
+                                    "game_exposure",
+                                    "Exposure",
+                                    "exposure",
+                                    "LARP_EXPOSURE",
+                                    &[
+                                        ("default", "Default"),
+                                        ("-2.0", "-2.0 EV"),
+                                        ("-1.0", "-1.0 EV"),
+                                        ("-0.5", "-0.5 EV"),
+                                        ("0.0", "0.0 EV"),
+                                        ("0.5", "+0.5 EV"),
+                                        ("1.0", "+1.0 EV"),
+                                        ("2.0", "+2.0 EV"),
+                                    ],
+                                );
+                                ui.end_row();
+
+                                self.game_setting_combo(
+                                    ui,
+                                    "game_upscaler",
+                                    "Upscaler",
+                                    "upscaler",
+                                    "LARP_UPSCALER",
+                                    &[
+                                        ("default", "Default"),
+                                        ("off", "Off"),
+                                        ("dlss", "NVIDIA DLSS"),
+                                        ("fsr", "AMD FSR"),
+                                        ("dittosr", "DittoSR"),
+                                    ],
+                                );
+                                self.game_setting_combo(
+                                    ui,
+                                    "game_upscaler_scale",
+                                    "Upscaler scale",
+                                    "upscaler_mode",
+                                    "LARP_UPSCALER_SCALE",
+                                    &[
+                                        ("default", "Default"),
+                                        ("native", "Native"),
+                                        ("ultra quality", "Ultra quality"),
+                                        ("quality", "Quality"),
+                                        ("balanced", "Balanced"),
+                                        ("performance", "Performance"),
+                                        ("ultra performance", "Ultra performance"),
+                                    ],
+                                );
+                                ui.end_row();
+
+                                self.game_setting_combo(
+                                    ui,
+                                    "game_frame_generation",
+                                    "Frame generation",
+                                    "frame_generation",
+                                    "LARP_FRAME_GENERATION",
+                                    &[
+                                        ("default", "Default / Off"),
+                                        ("off", "Off"),
+                                        ("2x", "2x"),
+                                        ("3x", "3x"),
+                                        ("4x", "4x"),
+                                        ("5x", "5x"),
+                                        ("6x", "6x"),
+                                    ],
+                                );
+                                self.game_setting_combo(
+                                    ui,
+                                    "game_frame_generator",
+                                    "Frame generator",
+                                    "frame_generator",
+                                    "LARP_FRAME_GENERATOR",
+                                    &[
+                                        ("default", "Default"),
+                                        ("dlss", "DLSS"),
+                                        ("fsr", "FSR"),
+                                        ("mvfg", "MVFG"),
+                                        ("ditto", "DittoSR"),
+                                    ],
+                                );
+                                ui.end_row();
+
+                                self.game_setting_combo(
+                                    ui,
+                                    "game_hdr",
+                                    "HDR",
+                                    "hdr",
+                                    "LARP_HDR",
+                                    &[("default", "Default / Off"), ("0", "Off"), ("1", "On")],
+                                );
+                                self.game_setting_combo(
+                                    ui,
+                                    "game_reflex",
+                                    "NVIDIA Reflex",
+                                    "reflex",
+                                    "LARP_REFLEX",
+                                    &[
+                                        ("default", "Default"),
+                                        ("off", "Off"),
+                                        ("on", "On"),
+                                        ("boost", "On + Boost"),
+                                    ],
+                                );
+                                ui.end_row();
+
+                                self.game_setting_combo(
+                                    ui,
+                                    "game_texture_detail",
+                                    "Texture detail",
+                                    "texture_detail",
+                                    "LARP_TEXTURE_DETAIL",
+                                    &[
+                                        ("default", "Default / Full"),
+                                        ("0", "Full"),
+                                        ("1", "1 level down"),
+                                        ("2", "2 levels down"),
+                                    ],
+                                );
+                                self.game_setting_combo(
+                                    ui,
+                                    "game_stream_budget",
+                                    "Stream budget",
+                                    "stream_budget",
+                                    "LARP_STREAM_BUDGET",
+                                    &[
+                                        ("default", "Default"),
+                                        ("2000", "2000 MB"),
+                                        ("3000", "3000 MB"),
+                                        ("4000", "4000 MB"),
+                                        ("5000", "5000 MB"),
+                                        ("6000", "6000 MB"),
+                                    ],
+                                );
+                                ui.end_row();
+
+                                self.game_setting_combo(
+                                    ui,
+                                    "game_card_budget",
+                                    "Card budget",
+                                    "card_budget",
+                                    "LARP_CARD_BUDGET",
+                                    &[
+                                        ("default", "Default"),
+                                        ("4096", "4096 MB"),
+                                        ("6144", "6144 MB"),
+                                        ("8192", "8192 MB"),
+                                        ("10240", "10240 MB"),
+                                        ("12288", "12288 MB"),
+                                    ],
+                                );
+                                self.game_setting_combo(
+                                    ui,
+                                    "game_cvv",
+                                    "NVAPI CPU-visible VRAM",
+                                    "nvapi_cvv",
+                                    "LARP_CVV",
+                                    &[("default", "Default / Off"), ("0", "Off"), ("1", "On")],
+                                );
+                                ui.end_row();
+                            });
+                    });
+                    });
+
+                    ui.add_space(10.0);
+                    ui.add_enabled_ui(can_edit, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.game_settings_text)
+                                .font(TextStyle::Monospace)
+                                .desired_rows(24)
+                                .desired_width(f32::INFINITY)
+                                .code_editor(),
+                        );
+                    });
+
+                    ui.add_space(8.0);
+                    egui::CollapsingHeader::new("F10 settings found in the LARP source")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.label(muted("Availability depends on the installed build and GPU. Changes made here are read on the next launch; controls.ini remains a separate input file."));
+                            ui.label("Display: language, resolution, frame rate, display mode, gamma, exposure, HDR, motion blur and sync interval.");
+                            ui.label("Upscaling: DLSS, FSR or DittoSR, render scale, sharpening, frame generation, frame generator, Reflex and texture detail.");
+                            ui.label("Performance: stream/card memory budgets, NVAPI CPU-visible VRAM, pipeline cache and graphics quality options.");
+                            ui.label("Input: controls mode, prompts, mouse sensitivity, invert-Y, wheel direction, vehicle auto-center and DualSense options.");
+                            ui.label("Windows example:  frame_rate = 60    upscaler = dlss    frame_generation = 2x");
+                            ui.label("Linux example:    LARP_FRAME_RATE=60    LARP_UPSCALER=dlss    LARP_FRAME_GENERATION=2x");
+                        });
+                });
+        });
     }
 
     fn page_guides(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
@@ -2199,6 +2825,7 @@ impl eframe::App for App {
             Page::Play => self.page_play(ctx, &mut acts),
             Page::Versions => self.page_versions(ctx, &mut acts),
             Page::Settings => self.page_settings(ctx, &mut acts),
+            Page::GameSettings => self.page_game_settings(ctx, &mut acts),
             Page::Guides => self.page_guides(ctx, &mut acts),
             Page::Logs => self.page_logs(ctx, &mut acts),
         }
