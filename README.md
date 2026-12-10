@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **2.2.2**
+Current release: **2.3.0**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -13,6 +13,9 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - Built-in guides for NVIDIA Streamline, MFG Unlocker, and OptiScaler/OptiFiner.
 - User-provided MFG DLL installation into the selected Windows build.
 - Cross-platform save manager with ZIP import/export and numeric save-name preservation.
+- Dedicated Game settings editor for Windows `options.ini` and Linux `~/.config/larp/linux.env`.
+- Common Game settings dropdowns for output resolution, frame rate, upscaling, frame generation,
+  HDR, Reflex, texture detail, and memory budgets.
 - Release notes, logs, version management, update-over-copy installs, and checksum validation.
 - Blue UI theme with persistent settings, JSON import/export, and configurable log level.
 - Optional Windows-only LarpCity Neo mode for the experimental C++ builds, with a separate
@@ -52,6 +55,14 @@ disabled or missing, it defaults to `~/.local/share/larp/data/7952987A/saves/`. 
 overwrites files with matching names.
 
 Save files such as `0009000000000001` are copied without renaming.
+
+## Game settings
+
+Open **Game settings** in the sidebar. The common controls edit `options.ini` inside the selected
+Windows LARP build, or `~/.config/larp/linux.env` (the same path under `XDG_CONFIG_HOME`) on Linux.
+Advanced values remain available in the raw editor. Stop the game before saving; most file-based
+changes apply on the next launch. `PROTONPATH` and `LARP_GAME_EXE` are managed in **Settings**,
+where their saved values can also be deleted.
 
 ## Build
 

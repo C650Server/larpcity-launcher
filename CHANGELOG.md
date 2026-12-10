@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.3.0 - 2026-12-10
+
+### Added
+
+- Dedicated Game settings tab with load, edit, save, reload, and open-file actions.
+- Dropdowns for resolution, frame rate, upscaling, frame generation, HDR, Reflex, texture detail,
+  and stream/card memory budgets.
+- Platform-aware game settings paths: Windows `<Larp build>/options.ini` and Linux
+  `~/.config/larp/linux.env`.
+- F10 settings guidance for display, upscaling, frame generation, HDR, memory, input, and
+  graphics options.
+- Delete buttons for saved `PROTONPATH` and `LARP_GAME_EXE` general settings.
+- Scrollable Settings and Game settings pages for smaller windows and long configuration files.
+
 ## 2.2.2 - 2026-12-10
 
 ### Fixed
