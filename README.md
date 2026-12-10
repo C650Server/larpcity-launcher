@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **2.4.0**
+Current release: **2.5.0**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -20,6 +20,8 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
   and 5120×1440 ultrawide modes), frame rate, upscaling, frame generation,
   HDR, Reflex, texture detail, and memory budgets.
 - Release notes, logs, version management, update-over-copy installs, and checksum validation.
+- Configurable version storage: choose a folder such as `D:\\LARP` or `/mnt/games/LARP`; regular
+  and Neo builds are kept in separate subfolders.
 - Blue UI theme with persistent settings, JSON import/export, and configurable log level.
 - Optional Windows-only LarpCity Neo mode for the experimental C++ builds, with a separate
   `LarpNeo` version store and launch commands.
@@ -67,6 +69,10 @@ its own `LarpNeo` folder; it does not replace a regular `Larp` install.
 Use **Settings → Export settings** to write `config-export.json` in the launcher data folder,
 or **Import settings…** to restore a JSON settings file. The export contains launcher paths,
 the active release channel, and log preferences, but never includes game files or third-party DLLs.
+Use **Settings → Version storage** to choose where new LARP versions are installed. Leave it empty
+to use the platform default. The launcher automatically adds `regular` and `neo` subfolders and
+continues discovering versions in the previous/default folder, so changing this setting does not
+hide existing installations.
 On Windows the launcher data is stored in `%LOCALAPPDATA%\\larp-launcher` and configuration in
 `%APPDATA%\\larp-launcher`; older `.local\\share` and `.config` launcher folders are migrated
 automatically when possible.

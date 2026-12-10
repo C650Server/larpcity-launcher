@@ -53,6 +53,7 @@ enum PickTarget {
     MfgFile,
     ConfigImport,
     SavesImport,
+    VersionsPath,
 }
 
 enum Msg {
@@ -319,7 +320,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let cfg = load_config();
         setup_style(&cc.egui_ctx, cfg.neo_enabled);
-        cleanup_partials();
+        cleanup_partials_for_path(&cfg.versions_path);
         let mut app = App {
             ctx: cc.egui_ctx.clone(),
             tx,
@@ -672,7 +673,7 @@ impl App {
     }
 
     fn refresh_installed(&mut self) {
-        self.installed = installed_versions_for(self.is_neo());
+        self.installed = installed_versions_for_path(self.is_neo(), &self.cfg.versions_path);
         if !self
             .installed
             .iter()
@@ -953,6 +954,10 @@ impl App {
                     Ok(Some(p)) => match target {
                         PickTarget::GameDir | PickTarget::GameFile => self.cfg.game_path = p,
                         PickTarget::MfgFile => self.cfg.mfg_dll_path = p,
+                        PickTarget::VersionsPath => {
+                            self.cfg.versions_path = p;
+                            self.refresh_installed();
+                        }
                         PickTarget::ConfigImport => match fs::read_to_string(&p)
                             .ok()
                             .and_then(|s| serde_json::from_str::<Config>(&s).ok())
@@ -1011,6 +1016,13 @@ impl App {
                 "MFG Unlocker DLL".to_string(),
                 self.cfg.mfg_dll_path.clone(),
             ),
+            PickTarget::VersionsPath => (
+                true,
+                "LARP versions folder".to_string(),
+                versions_storage_root(&self.cfg.versions_path)
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             PickTarget::ConfigImport => (
                 false,
                 "Import launcher settings".to_string(),
@@ -1058,6 +1070,7 @@ impl App {
             .as_ref()
             .and_then(|t| self.installed_by_tag(t))
             .cloned();
+        let install_dir = versions_dir_for_setting(&self.cfg.versions_path, rel.neo);
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(Mutex::new(("Starting".to_string(), 0u64, 0u64)));
         self.job = Some(InstallJob {
@@ -1072,7 +1085,7 @@ impl App {
                     *p = (stage.to_string(), done, total);
                 }
             };
-            let res = match install(&rel, base.as_ref(), &report, &cancel) {
+            let res = match install_in(&rel, base.as_ref(), &install_dir, &report, &cancel) {
                 Ok(()) => Ok(()),
                 Err(InstallError::Cancelled) => Err(None),
                 Err(InstallError::Failed(e)) => Err(Some(e)),
@@ -1712,7 +1725,10 @@ impl App {
                 let p = self.data_dir();
                 self.open_dir(p);
             }
-            Act::OpenVersionsDir => self.open_dir(versions_dir_for(self.is_neo())),
+            Act::OpenVersionsDir => self.open_dir(versions_dir_for_setting(
+                &self.cfg.versions_path,
+                self.is_neo(),
+            )),
             Act::ReloadGameSettings => self.reload_game_settings(),
             Act::SaveGameSettings => self.save_game_settings(),
             Act::OpenGameSettings => self.open_game_settings(),
@@ -2289,6 +2305,7 @@ impl App {
 
     fn page_settings(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let neo_before = self.cfg.neo_enabled;
+        let versions_path_before = self.cfg.versions_path.clone();
         egui::CentralPanel::default().frame(page_frame(18)).show(ctx, |ui| {
             ui.label(RichText::new("Settings").size(26.0).strong());
             ui.add_space(8.0);
@@ -2366,6 +2383,39 @@ impl App {
                             ui.label(muted(format!("Repository: {}", self.cfg.neo_repo)));
                         } else {
                             ui.label(muted("Regular LarpCity builds use the Rust launcher and the regular Larp folder."));
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Version storage");
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.cfg.versions_path)
+                                    .desired_width(420.0)
+                                    .hint_text("Default launcher data folder"),
+                            );
+                            if button(ui, "Folder…").clicked() {
+                                acts.push(Act::Browse(PickTarget::VersionsPath));
+                            }
+                            if button(ui, "Reset").clicked() {
+                                self.cfg.versions_path.clear();
+                            }
+                        });
+                        let raw = self.cfg.versions_path.trim();
+                        if raw.is_empty() {
+                            ui.label(muted(format!(
+                                "Default: {} (regular/ and neo/ are added automatically).",
+                                versions_dir().display()
+                            )));
+                        } else if !PathBuf::from(raw).is_absolute() {
+                            ui.label(RichText::new("Choose an absolute folder path, such as D:\\LARP or /mnt/games/LARP.").color(WARN).size(12.5));
+                        } else {
+                            ui.label(muted(format!(
+                                "New installs use {} (regular/ and neo/ are added automatically).",
+                                versions_storage_root(raw).display()
+                            )));
+                            ui.label(muted("Existing versions in the previous/default folder remain discoverable; new installs use this folder."));
                         }
                     });
                     ui.end_row();
@@ -2609,6 +2659,9 @@ impl App {
             self.refresh_installed();
             self.rescan_protons();
             self.refresh_releases();
+        }
+        if versions_path_before != self.cfg.versions_path {
+            self.refresh_installed();
         }
     }
 

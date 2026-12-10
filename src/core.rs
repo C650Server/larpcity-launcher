@@ -191,6 +191,22 @@ pub fn config_file() -> PathBuf {
 pub fn versions_dir() -> PathBuf {
     data_home().join("larp-launcher").join("versions")
 }
+
+/// Resolve the user-selected parent folder for installed versions. An empty
+/// setting keeps the launcher in its platform-native default location.
+pub fn versions_storage_root(setting: &str) -> PathBuf {
+    let path = PathBuf::from(setting.trim());
+    if !setting.trim().is_empty() && path.is_absolute() {
+        path
+    } else {
+        versions_dir()
+    }
+}
+
+pub fn versions_dir_for_setting(setting: &str, neo: bool) -> PathBuf {
+    versions_storage_root(setting).join(if neo { "neo" } else { "regular" })
+}
+
 pub fn versions_dir_for(neo: bool) -> PathBuf {
     versions_dir().join(if neo { "neo" } else { "regular" })
 }
@@ -278,6 +294,9 @@ pub struct Config {
     pub streamline_enabled: bool,
     pub optiscaler_enabled: bool,
     pub neo_enabled: bool,
+    /// Optional parent folder for installed versions. Empty uses the default
+    /// platform data folder; channel subfolders are added automatically.
+    pub versions_path: String,
     pub neo_repo: String,
     pub log_level: String,
     pub log_to_file: bool,
@@ -299,6 +318,7 @@ impl Default for Config {
             streamline_enabled: false,
             optiscaler_enabled: false,
             neo_enabled: false,
+            versions_path: String::new(),
             neo_repo: DEFAULT_NEO_REPO.into(),
             log_level: "info".into(),
             log_to_file: true,
@@ -980,9 +1000,19 @@ pub struct Installed {
     pub root_dir: PathBuf,
 }
 
+#[cfg(test)]
 pub fn installed_versions_for(neo: bool) -> Vec<Installed> {
+    installed_versions_for_path(neo, "")
+}
+
+pub fn installed_versions_for_path(neo: bool, storage_path: &str) -> Vec<Installed> {
     let mut found = Vec::new();
-    let mut dirs = vec![versions_dir_for(neo)];
+    let selected = versions_dir_for_setting(storage_path, neo);
+    let default = versions_dir_for(neo);
+    let mut dirs = vec![selected];
+    if dirs[0] != default {
+        dirs.push(default);
+    }
     if !neo {
         // Versions installed by launcher 2.0.0 and earlier lived directly here.
         dirs.push(versions_dir());
@@ -1055,12 +1085,13 @@ pub fn installed_versions() -> Vec<Installed> {
     installed_versions_for(false)
 }
 
-pub fn cleanup_partials() {
+pub fn cleanup_partials_for_path(storage_path: &str) {
     for variant in [false, true] {
-        #[cfg(windows)]
-        let mut dirs = vec![versions_dir_for(variant)];
-        #[cfg(not(windows))]
-        let dirs = vec![versions_dir_for(variant)];
+        let mut dirs = vec![
+            versions_dir_for_setting(storage_path, variant),
+            versions_dir_for(variant),
+        ];
+        dirs.dedup();
         #[cfg(windows)]
         dirs.push(
             home()
@@ -1877,13 +1908,23 @@ fn prune_stale(root: &Path, written: &BTreeSet<PathBuf>) -> io::Result<()> {
 
 /// Installs `rel`. With `base`, that installed version is copied first and the
 /// release's (small) update zip is applied over the copy; without it the full zip is unpacked.
+#[cfg(test)]
 pub fn install(
     rel: &Release,
     base: Option<&Installed>,
     progress: Progress,
     cancel: &AtomicBool,
 ) -> Result<(), InstallError> {
-    let vdir = versions_dir_for(rel.neo);
+    install_in(rel, base, &versions_dir_for(rel.neo), progress, cancel)
+}
+
+pub fn install_in(
+    rel: &Release,
+    base: Option<&Installed>,
+    vdir: &Path,
+    progress: Progress,
+    cancel: &AtomicBool,
+) -> Result<(), InstallError> {
     fs::create_dir_all(&vdir)?;
     let name = safe_dir_name(&rel.tag);
     let final_dir = vdir.join(&name);
@@ -2419,6 +2460,15 @@ mod tests {
         assert!(launcher_asset_matches(
             "larp-launcher-v2.4.0-linux-x86_64.zip"
         ));
+        assert_eq!(versions_storage_root(""), versions_dir());
+        assert_eq!(
+            versions_dir_for_setting("/mnt/games/LARP", false),
+            PathBuf::from("/mnt/games/LARP/regular")
+        );
+        assert_eq!(
+            versions_dir_for_setting("/mnt/games/LARP", true),
+            PathBuf::from("/mnt/games/LARP/neo")
+        );
         let windows_cmd = windows_script_command(
             Path::new(r"C:\Program Files\Larp City\series-x.cmd"),
             &[r"C:\Games\Game\game_scarlett_master.exe".into()],

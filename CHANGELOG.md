@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.0 - 2026-12-10
+
+### Added
+
+- Settings now allows choosing a custom parent folder for installed LARP versions, including separate
+  `regular` and `neo` subfolders while keeping existing default-folder installations discoverable.
+
 ## 2.4.0 - 2026-12-10
 
 ### Added
