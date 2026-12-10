@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.3.4 - 2026-12-10
+
+### Fixed
+
+- Fixed Windows Play launching for LARP packages that read the game folder from `game-dir.txt`.
+- Windows batch scripts are no longer given the game path as an unsupported PowerShell argument.
+
 ## 2.3.3 - 2026-12-10
 
 ### Fixed
