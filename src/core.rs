@@ -238,10 +238,24 @@ pub fn load_config() -> Config {
     if cfg.console != "series-s" {
         cfg.console = "series-x".into();
     }
-    if cfg.repo.trim().is_empty() {
+    if cfg.repo.trim().is_empty()
+        || matches!(
+            cfg.repo.trim(),
+            "larpcity/larp"
+                | "https://github.com/larpcity/larp"
+                | "https://github.com/larpcity/larp.git"
+        )
+    {
         cfg.repo = DEFAULT_REPO.into();
     }
-    if cfg.neo_repo.trim().is_empty() {
+    if cfg.neo_repo.trim().is_empty()
+        || matches!(
+            cfg.neo_repo.trim(),
+            "larpcity/larpcity-neo"
+                | "https://github.com/larpcity/larpcity-neo"
+                | "https://github.com/larpcity/larpcity-neo.git"
+        )
+    {
         cfg.neo_repo = DEFAULT_NEO_REPO.into();
     }
     if !matches!(cfg.log_level.as_str(), "quiet" | "info" | "debug") {
