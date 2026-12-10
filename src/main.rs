@@ -1228,8 +1228,36 @@ impl App {
             );
             return;
         }
+        if cfg!(windows) {
+            // Windows LARP packages read the game folder from game-dir.txt.
+            // Passing the executable as an extra argument makes launch.ps1
+            // reject the call because its only supported parameter is
+            // -SeriesS, so keep the package's file-based contract here.
+            let Some(game_dir) = game.parent() else {
+                self.alert(
+                    "Invalid game path",
+                    format!(
+                        "Could not determine the folder containing {}.",
+                        GAME_EXE_NAME
+                    ),
+                );
+                return;
+            };
+            let game_dir_file = inst.root_dir.join("game-dir.txt");
+            if let Err(error) = fs::write(&game_dir_file, format!("{}\r\n", game_dir.display())) {
+                self.alert(
+                    "Could not save game folder",
+                    format!("{}\n\n{error}", game_dir_file.display()),
+                );
+                return;
+            }
+            self.log_line(&format!(
+                "[launcher] Windows game folder: {}\n",
+                game_dir.display()
+            ));
+        }
         let mut cmd = if cfg!(windows) {
-            windows_script_command(&script, &[game.to_string_lossy().into_owned()])
+            windows_script_command(&script, &[])
         } else {
             vec![
                 "bash".to_string(),
