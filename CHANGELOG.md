@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.1.0 - 2026-12-11
+
+### Changed
+
+- Added a dedicated **Saves** tab with installed-version-style cards for each version.
+- Save snapshots now show their date and size and can be restored or deleted from their version card.
+- Save imports and restores continue to create an automatic backup before changing game saves.
+- Removed the separate Guides tab; the one-click integration installer remains in Game settings.
+
 ## 3.0.0 - 2026-12-11
 
 ### Added

@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **3.0.0**
+Current release: **3.1.0**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -10,7 +10,8 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - GPU-aware Windows release selection for NVIDIA, AMD, and Intel hardware.
 - Native Windows launching without Proton.
 - Linux Proton discovery and setup support.
-- Built-in guides for NVIDIA Streamline, MFG Unlocker, and OptiScaler/OptiFiner.
+- One-click optional Windows integration installer for NVIDIA Streamline, MFG Unlocker, and
+  OptiScaler/OptiFiner in Game settings.
 - Optional Windows integration installer for Streamline, OptiScaler, and MFG Unlocker from their
   official GitHub releases, with digest verification, backups, and per-tool Game settings toggles.
 - User-provided MFG DLL installation into the selected Windows build.
@@ -89,10 +90,13 @@ On Windows the launcher data is stored in `%LOCALAPPDATA%\\larp-launcher` and co
 `%APPDATA%\\larp-launcher`; older `.local\\share` and `.config` launcher folders are migrated
 automatically when possible.
 
-## Save manager
+## Save Manager
 
-Settings includes **Export saves**, **Import saves…**, and **Open save folder** for the selected
-installed version. Save archives are ZIP files stored in the launcher data folder. The game save
+Open **Saves** in the sidebar to manage saves separately from launcher settings. Each installed
+version is shown as a version card, with its snapshots displayed as nested cards showing the
+snapshot date, size, and restore/delete actions. The selected version also provides **Export
+saves**, **Import saves…**, and **Open save folder**. Imports and restores create an automatic
+backup first. Save archives are ZIP files stored in the launcher data folder. The game save
 directory is `<Larp directory>/data/7952987A/saves` on Windows. On Linux it uses
 `LARP_HOME/data/7952987A/saves` from `~/.config/larp/linux.env`; when that configuration is
 disabled or missing, it defaults to `~/.local/share/larp/data/7952987A/saves/`. Importing
@@ -135,8 +139,8 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ## Windows frame generation
 
-Open **Game settings → Optional Windows integrations** for the guided installer, or **Settings → Guides**
-for the manual instructions. The installer places Streamline DLLs in `Larp\\bin\\streamline`,
+Open **Game settings → Optional Windows integrations** for the guided installer. The installer
+places Streamline DLLs in `Larp\\bin\\streamline`,
 OptiScaler as `Larp\\bin\\dxgi.dll`, and MFG Unlocker as `Larp\\bin\\winmm.dll`. It enables
 `LARP_FG_BACKEND=streamline` and/or `LARP_MFG_UNLOCKER=1` in the managed `user.env` block.
 The manual Settings flow can still copy a user-selected `MFGUnlocker.dll` or `winmm.dll` into

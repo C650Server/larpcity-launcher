@@ -33,9 +33,9 @@ const WARN: Color32 = Color32::from_rgb(0xe0, 0xb2, 0x52);
 enum Page {
     Play,
     Versions,
+    Saves,
     Settings,
     GameSettings,
-    Guides,
     Logs,
 }
 
@@ -76,6 +76,7 @@ enum Dialog {
     ConfirmStop,
     ConfirmUninstall(String),
     SetupFirst,
+    FirstRunSetup,
     ConfirmQuit(String),
 }
 
@@ -88,6 +89,7 @@ enum Act {
     InstallIntegrations,
     CancelInstall,
     UseVersion(String),
+    LaunchVersion(String),
     Uninstall(String),
     OpenVersion(String),
     ReleasePage(String),
@@ -106,6 +108,10 @@ enum Act {
     ExportConfig,
     ExportSaves,
     ImportSaves,
+    CreateSaveSnapshot,
+    RestoreSave(PathBuf),
+    DeleteSaveSnapshot(PathBuf),
+    SelectSaveVersion(String),
     OpenSaves,
     SetNeo(bool),
     CheckLauncherUpdate,
@@ -117,6 +123,7 @@ struct InstallJob {
     tag: String,
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<(String, u64, u64)>>,
+    started: Instant,
 }
 
 struct Running {
@@ -163,6 +170,8 @@ struct App {
     launcher_install_status: String,
     launcher_checking: bool,
     launcher_updating: bool,
+    repository_warning: String,
+    release_source: String,
 }
 
 fn now_ms() -> u64 {
@@ -170,6 +179,20 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn fmt_duration(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return "calculating…".into();
+    }
+    let seconds = seconds.round() as u64;
+    if seconds >= 3600 {
+        format!("{}h {:02}m", seconds / 3600, (seconds / 60) % 60)
+    } else if seconds >= 60 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 fn take_utf8(pending: &mut Vec<u8>, last: bool) -> String {
@@ -302,31 +325,6 @@ fn setting_entry(line: &str) -> Option<(&str, &str)> {
     (!key.is_empty()).then_some((key, value))
 }
 
-fn guide_card(
-    ui: &mut egui::Ui,
-    title: &str,
-    subtitle: &str,
-    modern: bool,
-    content: impl FnOnce(&mut egui::Ui),
-) {
-    egui::Frame::NONE
-        .fill(PANEL)
-        .stroke(if modern {
-            Stroke::new(1.0_f32, BORDER)
-        } else {
-            Stroke::NONE
-        })
-        .inner_margin(if modern { 16 } else { 12 })
-        .corner_radius(if modern { 8 } else { 4 })
-        .show(ui, |ui| {
-            ui.label(RichText::new(title).size(16.0).strong());
-            ui.label(muted(subtitle));
-            ui.add_space(6.0);
-            content(ui);
-        });
-    ui.add_space(10.0);
-}
-
 fn card_frame(modern: bool) -> egui::Frame {
     egui::Frame::NONE
         .fill(PANEL)
@@ -420,6 +418,8 @@ impl App {
             launcher_install_status: String::new(),
             launcher_checking: false,
             launcher_updating: false,
+            repository_warning: String::new(),
+            release_source: String::new(),
         };
         if let Ok(text) = std::fs::read_to_string(releases_cache()) {
             if let Ok(c) = serde_json::from_str::<ReleaseCache>(&text) {
@@ -428,6 +428,12 @@ impl App {
                     && (c.gpu.is_empty() || c.gpu == app.gpu.vendor)
                 {
                     app.releases = c.releases;
+                    app.release_source = c.source;
+                    if c.repo != app.active_repo() {
+                        app.repository_warning = format!(
+                            "The release repository changed since the saved release list was downloaded. Refresh before installing."
+                        );
+                    }
                     app.rel_status = ("Saved list. Checking for new releases…".into(), false);
                 }
             }
@@ -436,6 +442,9 @@ impl App {
         app.rescan_protons();
         app.refresh_releases();
         app.check_launcher_update();
+        if !app.cfg.setup_completed {
+            app.dialog = Some(Dialog::FirstRunSetup);
+        }
         app
     }
 
@@ -942,6 +951,18 @@ impl App {
                             ),
                             false,
                         );
+                        self.release_source = source.clone();
+                        self.repository_warning = if source != repo {
+                            format!(
+                                "The primary repository was unavailable; releases came from backup: {source}. Verify the source before installing."
+                            )
+                        } else if release_sources(&repo, self.is_neo()).len() == 1 {
+                            format!(
+                                "You are using a custom release repository: {source}. Only install builds you trust."
+                            )
+                        } else {
+                            String::new()
+                        };
                         let _ = write_json(
                             &releases_cache(),
                             &ReleaseCache {
@@ -950,6 +971,7 @@ impl App {
                                 releases: rels.clone(),
                                 platform: platform_label().into(),
                                 gpu: detect_gpu().vendor,
+                                source,
                             },
                         );
                         self.releases = rels;
@@ -1156,6 +1178,7 @@ impl App {
             tag: rel.tag.clone(),
             cancel: cancel.clone(),
             progress: progress.clone(),
+            started: Instant::now(),
         });
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
@@ -1175,6 +1198,9 @@ impl App {
     }
 
     fn integration_selection(&self) -> IntegrationSelection {
+        if !self.cfg.third_party_integrations {
+            return IntegrationSelection::default();
+        }
         IntegrationSelection {
             streamline: self.cfg.streamline_enabled,
             optiscaler: self.cfg.optiscaler_enabled,
@@ -1228,6 +1254,7 @@ impl App {
             tag: "optional integrations".into(),
             cancel: cancel.clone(),
             progress: progress.clone(),
+            started: Instant::now(),
         });
         self.log_line(&format!(
             "[launcher] Installing optional integrations into {}.\n",
@@ -1317,6 +1344,7 @@ impl App {
         match std::fs::create_dir_all(&target_dir).and_then(|_| std::fs::copy(&source, &target)) {
             Ok(_) => {
                 self.cfg.mfg_enabled = true;
+                self.cfg.third_party_integrations = true;
                 self.log_line(&format!(
                     "[launcher] Installed MFG Unlocker as {} and enabled LARP_MFG_UNLOCKER.\n",
                     target.display()
@@ -1402,6 +1430,12 @@ impl App {
         let Some((inst, env)) = self.prepare(true) else {
             return;
         };
+        if let Err(error) = mark_version_used(&inst) {
+            self.log_line(&format!(
+                "[launcher] Could not record last-used time for {}: {error}\n",
+                inst.meta.tag
+            ));
+        }
         if self.is_neo() {
             let script = inst.root_dir.join(if self.cfg.console == "series-s" {
                 "series-s.cmd"
@@ -1697,6 +1731,33 @@ impl App {
             .map(|i| saves_dir_for(&i.root_dir))
     }
 
+    fn create_save_snapshot(&mut self) {
+        let Some(source) = self.selected_saves_dir() else {
+            self.alert(
+                "No version selected",
+                "Install and select a version before creating a save snapshot.",
+            );
+            return;
+        };
+        match snapshot_saves(
+            &source,
+            if self.is_neo() { "neo" } else { "regular" },
+            &self.cfg.selected_version,
+            "manual",
+        ) {
+            Ok(snapshot) => self.alert(
+                "Save snapshot created",
+                format!(
+                    "Saved {} file(s), {}.\n\n{}",
+                    snapshot.files,
+                    fmt_size(snapshot.size),
+                    snapshot.path.display()
+                ),
+            ),
+            Err(error) => self.alert("Snapshot failed", error),
+        }
+    }
+
     fn export_saves_now(&mut self) {
         let Some(source) = self.selected_saves_dir() else {
             self.alert(
@@ -1727,6 +1788,21 @@ impl App {
             );
             return;
         };
+        if destination.is_dir() {
+            let backup = snapshot_saves(
+                &destination,
+                if self.is_neo() { "neo" } else { "regular" },
+                &self.cfg.selected_version,
+                "before-import",
+            );
+            if let Err(error) = backup {
+                self.alert(
+                    "Save import stopped",
+                    format!("Could not create the automatic backup:\n{error}"),
+                );
+                return;
+            }
+        }
         match import_saves(archive, &destination) {
             Ok(count) => {
                 self.alert(
@@ -1739,6 +1815,44 @@ impl App {
                 ));
             }
             Err(e) => self.alert("Save import failed", e),
+        }
+    }
+
+    fn restore_save_snapshot(&mut self, archive: &PathBuf) {
+        let Some(destination) = self.selected_saves_dir() else {
+            self.alert(
+                "No version selected",
+                "Install and select a version before restoring saves.",
+            );
+            return;
+        };
+        if destination.is_dir() {
+            let backup = snapshot_saves(
+                &destination,
+                if self.is_neo() { "neo" } else { "regular" },
+                &self.cfg.selected_version,
+                "before-restore",
+            );
+            if let Err(error) = backup {
+                self.alert(
+                    "Restore stopped",
+                    format!("Could not create the automatic backup:\n{error}"),
+                );
+                return;
+            }
+        }
+        match restore_saves(archive, &destination) {
+            Ok(count) => {
+                self.log_line(&format!(
+                    "[launcher] Restored {count} save file(s) from {}.\n",
+                    archive.display()
+                ));
+                self.alert(
+                    "Save restored",
+                    format!("Restored {count} file(s) from:\n{}", archive.display()),
+                );
+            }
+            Err(error) => self.alert("Save restore failed", error),
         }
     }
 
@@ -1758,6 +1872,10 @@ impl App {
             Act::UseVersion(t) => {
                 self.cfg.selected_version = t;
                 self.page = Page::Play;
+            }
+            Act::LaunchVersion(t) => {
+                self.cfg.selected_version = t;
+                self.on_play();
             }
             Act::Uninstall(t) => {
                 if matches!(&self.running, Some(r) if r.tag == t) {
@@ -1823,6 +1941,19 @@ impl App {
             }
             Act::ExportSaves => self.export_saves_now(),
             Act::ImportSaves => self.browse(PickTarget::SavesImport),
+            Act::CreateSaveSnapshot => self.create_save_snapshot(),
+            Act::RestoreSave(path) => self.restore_save_snapshot(&path),
+            Act::DeleteSaveSnapshot(path) => match fs::remove_file(&path) {
+                Ok(()) => self.log_line(&format!(
+                    "[launcher] Deleted save snapshot {}.\n",
+                    path.display()
+                )),
+                Err(error) => self.alert("Snapshot delete failed", error.to_string()),
+            },
+            Act::SelectSaveVersion(tag) => {
+                self.cfg.selected_version = tag;
+                self.page = Page::Saves;
+            }
             Act::OpenSaves => {
                 if let Some(path) = self.selected_saves_dir() {
                     self.open_dir(path);
@@ -1888,9 +2019,9 @@ impl App {
                 for (page, label) in [
                     (Page::Play, "Play"),
                     (Page::Versions, "Versions"),
+                    (Page::Saves, "Saves"),
                     (Page::Settings, "Settings"),
                     (Page::GameSettings, "Game settings"),
-                    (Page::Guides, "Guides"),
                     (Page::Logs, "Logs"),
                 ] {
                     let active = self.page == page;
@@ -2387,12 +2518,16 @@ impl App {
                 }
                 ui.label(RichText::new(status).color(if warn { WARN } else { MUTED }).size(12.5));
             });
+            if !self.repository_warning.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(self.repository_warning.clone()).color(WARN).size(12.5));
+            }
             ui.add_space(6.0);
 
             card_frame(self.cfg.modern_ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("Install or update a version").size(17.0).strong());
-                ui.label(muted("Fresh downloads are safest. You can also copy an installed version and apply a smaller update package when available."));
+                ui.label(muted("Fresh downloads are safest. Installs are transactional: a failed update is rolled back automatically, partial files are removed, and the previous installed version stays untouched."));
                 ui.add_space(4.0);
                 let target = self.release(&self.install_pick).cloned();
                 let installed_already = target.as_ref().map(|r| self.is_installed(&r.tag)).unwrap_or(false);
@@ -2401,7 +2536,7 @@ impl App {
                     .visible_releases()
                     .iter()
                     .map(|r| {
-                        let kind = if r.prerelease { "test" } else { "stable" };
+                        let kind = if r.prerelease { "TEST BUILD" } else { "stable" };
                         let mark = if self.is_installed(&r.tag) { "  (installed)" } else { "" };
                         (r.tag.clone(), format!("{}   {kind}, {}{mark}", r.tag, fmt_date(&r.published)))
                     })
@@ -2457,6 +2592,24 @@ impl App {
                         (None, _) => format!("Downloads the full package ({}).", fmt_size(rel.full.size)),
                     };
                     ui.label(muted(if installed_already { format!("{} is already installed.", rel.tag) } else { explain }));
+                    if !installed_already {
+                        let pkg = if self.base_pick.is_some() {
+                            rel.update.as_ref().unwrap_or(&rel.full)
+                        } else {
+                            &rel.full
+                        };
+                        let checksum = if !pkg.sha256.is_empty() {
+                            "SHA-256 supplied by the release"
+                        } else if !pkg.checksum_url.is_empty() {
+                            "SHA-256 sidecar will be downloaded and verified"
+                        } else {
+                            "No SHA-256 checksum published — install will be blocked"
+                        };
+                        ui.label(RichText::new(checksum).color(if pkg.sha256.is_empty() && pkg.checksum_url.is_empty() { WARN } else { OK }).size(12.5));
+                        if let Some(free) = free_space(&versions_dir_for_setting(&self.cfg.versions_path, rel.neo)) {
+                            ui.label(muted(format!("Disk space before download: {} free.", fmt_size(free))));
+                        }
+                    }
                 }
                 ui.add_space(4.0);
 
@@ -2470,7 +2623,17 @@ impl App {
                     Some(job) => {
                         let (stage, done, total) = job.progress.lock().map(|p| p.clone()).unwrap_or_default();
                         let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
-                        let detail = if total > 0 { format!("{stage} {}: {} of {}", job.tag, fmt_size(done), fmt_size(total)) } else { format!("{stage} {}…", job.tag) };
+                        let remaining = total.saturating_sub(done);
+                        let eta = if done > 0 && total > done {
+                            fmt_duration(remaining as f64 * job.started.elapsed().as_secs_f64() / done as f64)
+                        } else {
+                            "calculating…".into()
+                        };
+                        let detail = if total > 0 {
+                            format!("{stage} {}: {} / {} • {} remaining • ETA {}", job.tag, fmt_size(done), fmt_size(total), fmt_size(remaining), eta)
+                        } else {
+                            format!("{stage} {}…", job.tag)
+                        };
                         ui.horizontal(|ui| {
                             ui.add(egui::ProgressBar::new(frac).desired_width((ui.available_width() - 110.0).max(100.0)).fill(self.accent()).text(detail));
                             if button(ui, "Cancel").clicked() {
@@ -2492,13 +2655,21 @@ impl App {
                     ui.label(muted("Choose a release above and press Install. Your saves and launcher settings stay separate from the version files."));
                 });
             }
-            let rows: Vec<(String, String, String, String)> = self
+            let rows: Vec<(String, String, String, String, u64, u64, bool)> = self
                 .installed
                 .iter()
                 .map(|i| {
                     let name = self.release(&i.meta.tag).map(|r| r.name.clone()).unwrap_or_else(|| i.meta.name.clone());
                     let from = if i.meta.copied_from.is_empty() { String::new() } else { format!("copied from {}", i.meta.copied_from) };
-                    (i.meta.tag.clone(), name, fmt_date(&i.meta.published), from)
+                    (
+                        i.meta.tag.clone(),
+                        name,
+                        fmt_date(&i.meta.published),
+                        from,
+                        if i.meta.size == 0 { dir_size(&i.root_dir) } else { i.meta.size },
+                        i.meta.last_used,
+                        i.meta.prerelease,
+                    )
                 })
                 .collect();
             let selected = self.cfg.selected_version.clone();
@@ -2508,7 +2679,7 @@ impl App {
                 .max_height(ui.available_height())
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                for (tag, name, date, from) in rows {
+                for (tag, name, date, from, size, last_used, is_test) in rows {
                     egui::Frame::NONE
                         .fill(PANEL)
                         .stroke(Stroke::new(1.0_f32, BORDER))
@@ -2517,37 +2688,56 @@ impl App {
                         .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&tag).strong().color(OK));
-                                    if tag == selected {
-                                        ui.label(muted("selected for Play"));
-                                    }
-                                });
-                                let mut line = name.clone();
-                                if !date.is_empty() {
-                                    line.push_str(&format!("   {date}"));
-                                }
-                                if !from.is_empty() {
-                                    line.push_str(&format!("   {from}"));
-                                }
-                                ui.label(muted(line));
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let in_use = running_tag.as_deref() == Some(tag.as_str());
-                                if ui.add_enabled(!in_use, egui::Button::new("Uninstall")).clicked() {
-                                    acts.push(Act::Uninstall(tag.clone()));
-                                }
-                                if button(ui, "Release page").clicked() {
-                                    acts.push(Act::ReleasePage(tag.clone()));
-                                }
-                                if button(ui, "Open folder").clicked() {
-                                    acts.push(Act::OpenVersion(tag.clone()));
-                                }
-                                if ui.add_enabled(tag != selected, egui::Button::new("Use for Play")).clicked() {
-                                    acts.push(Act::UseVersion(tag.clone()));
-                                }
-                            });
+                            ui.label(RichText::new(&tag).strong().color(OK));
+                            if is_test {
+                                badge(ui, "TEST BUILD", WARN);
+                            } else {
+                                badge(ui, "STABLE", OK);
+                            }
+                            if tag == selected {
+                                ui.label(muted("selected for Play"));
+                            }
+                        });
+                        let mut line = name.clone();
+                        if !date.is_empty() {
+                            line.push_str(&format!("   {date}"));
+                        }
+                        if !from.is_empty() {
+                            line.push_str(&format!("   {from}"));
+                        }
+                        ui.label(muted(line));
+                        ui.label(muted(format!(
+                            "Installed size: {} • Last used: {}",
+                            fmt_size(size),
+                            fmt_timestamp(last_used)
+                        )));
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let in_use = running_tag.as_deref() == Some(tag.as_str());
+                            if ui
+                                .add_enabled(!in_use, egui::Button::new("Launch this version"))
+                                .clicked()
+                            {
+                                acts.push(Act::LaunchVersion(tag.clone()));
+                            }
+                            if ui
+                                .add_enabled(tag != selected, egui::Button::new("Set as default"))
+                                .clicked()
+                            {
+                                acts.push(Act::UseVersion(tag.clone()));
+                            }
+                            if button(ui, "Open folder").clicked() {
+                                acts.push(Act::OpenVersion(tag.clone()));
+                            }
+                            if button(ui, "Release page").clicked() {
+                                acts.push(Act::ReleasePage(tag.clone()));
+                            }
+                            if ui
+                                .add_enabled(!in_use, egui::Button::new("Uninstall"))
+                                .clicked()
+                            {
+                                acts.push(Act::Uninstall(tag.clone()));
+                            }
                         });
                     });
                 }
@@ -2555,10 +2745,169 @@ impl App {
         });
     }
 
+    fn page_saves(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let channel = if self.is_neo() { "neo" } else { "regular" };
+        let selected = self.cfg.selected_version.clone();
+        let installed = self.installed.clone();
+
+        egui::CentralPanel::default()
+            .frame(page_frame(18, self.cfg.modern_ui))
+            .show(ctx, |ui| {
+                page_heading(
+                    ui,
+                    "Saves",
+                    "Back up, import, and restore LARP saves for each installed version.",
+                    self.accent(),
+                    self.cfg.modern_ui,
+                );
+
+                if installed.is_empty() {
+                    card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                        ui.label(RichText::new("No installed versions").strong());
+                        ui.label(muted(
+                            "Install a LARP version first. Save snapshots are kept separately from version files.",
+                        ));
+                    });
+                    return;
+                }
+
+                if let Some(current) = self.installed_by_tag(&selected) {
+                    card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                        ui.label(RichText::new("Save tools").size(17.0).strong());
+                        ui.label(muted(format!(
+                            "Managing saves for {}: {}",
+                            current.meta.tag,
+                            saves_dir_for(&current.root_dir).display()
+                        )));
+                        ui.horizontal_wrapped(|ui| {
+                            if button(ui, "Create snapshot").clicked() {
+                                acts.push(Act::CreateSaveSnapshot);
+                            }
+                            if button(ui, "Export saves").clicked() {
+                                acts.push(Act::ExportSaves);
+                            }
+                            if button(ui, "Import saves…").clicked() {
+                                acts.push(Act::ImportSaves);
+                            }
+                            if button(ui, "Open save folder").clicked() {
+                                acts.push(Act::OpenSaves);
+                            }
+                        });
+                        ui.label(muted(
+                            "Imports and restores automatically create a dated backup first.",
+                        ));
+                    });
+                    ui.add_space(12.0);
+                }
+
+                egui::ScrollArea::vertical()
+                    .id_salt("saves_page_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for installed_version in installed {
+                            let tag = installed_version.meta.tag.clone();
+                            let is_selected = tag == selected;
+                            let snapshots = list_save_snapshots(channel, &tag);
+                            let name = self
+                                .release(&tag)
+                                .map(|release| release.name.clone())
+                                .unwrap_or_else(|| installed_version.meta.name.clone());
+                            let size = if installed_version.meta.size == 0 {
+                                dir_size(&installed_version.root_dir)
+                            } else {
+                                installed_version.meta.size
+                            };
+
+                            egui::Frame::NONE
+                                .fill(PANEL)
+                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .inner_margin(Margin::symmetric(14, 10))
+                                .corner_radius(8)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&tag).strong().color(OK));
+                                        if installed_version.meta.prerelease {
+                                            badge(ui, "TEST BUILD", WARN);
+                                        } else {
+                                            badge(ui, "STABLE", OK);
+                                        }
+                                        if is_selected {
+                                            ui.label(muted("selected for Play"));
+                                        }
+                                    });
+                                    ui.label(muted(name));
+                                    ui.label(muted(format!(
+                                        "Installed size: {} • Last used: {}",
+                                        fmt_size(size),
+                                        fmt_timestamp(installed_version.meta.last_used)
+                                    )));
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if !is_selected && button(ui, "Manage saves").clicked() {
+                                            acts.push(Act::SelectSaveVersion(tag.clone()));
+                                        }
+                                        if is_selected && button(ui, "Create snapshot").clicked() {
+                                            acts.push(Act::CreateSaveSnapshot);
+                                        }
+                                        if snapshots.is_empty() {
+                                            ui.label(muted("No snapshots yet."));
+                                        } else {
+                                            ui.label(muted(format!(
+                                                "{} snapshot(s)",
+                                                snapshots.len()
+                                            )));
+                                        }
+                                    });
+
+                                    for snapshot in snapshots {
+                                        let label = snapshot
+                                            .path
+                                            .file_stem()
+                                            .map(|name| name.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| "snapshot".into());
+                                        egui::Frame::NONE
+                                            .fill(PANEL2)
+                                            .stroke(Stroke::new(1.0_f32, BORDER))
+                                            .inner_margin(Margin::symmetric(10, 7))
+                                            .corner_radius(6)
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    badge(ui, "SNAPSHOT", self.accent());
+                                                    ui.label(RichText::new(label).strong());
+                                                });
+                                                ui.label(muted(format!(
+                                                    "Created: {} • Size: {}",
+                                                    fmt_timestamp(snapshot.created),
+                                                    fmt_size(snapshot.size)
+                                                )));
+                                                ui.horizontal_wrapped(|ui| {
+                                                    if button(ui, "Restore previous save").clicked() {
+                                                        if !is_selected {
+                                                            acts.push(Act::SelectSaveVersion(tag.clone()));
+                                                        }
+                                                        acts.push(Act::RestoreSave(snapshot.path.clone()));
+                                                    }
+                                                    if button(ui, "Delete snapshot").clicked() {
+                                                        acts.push(Act::DeleteSaveSnapshot(snapshot.path.clone()));
+                                                    }
+                                                });
+                                            });
+                                        ui.add_space(6.0);
+                                    }
+                                });
+                            ui.add_space(10.0);
+                        }
+                    });
+            });
+    }
+
     fn page_settings(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let neo_before = self.cfg.neo_enabled;
         let modern_before = self.cfg.modern_ui;
         let versions_path_before = self.cfg.versions_path.clone();
+        let repo_before = self.active_repo();
         egui::CentralPanel::default()
             .frame(page_frame(18, self.cfg.modern_ui))
             .show(ctx, |ui| {
@@ -2901,28 +3250,6 @@ impl App {
                     });
                     ui.end_row();
 
-                    ui.label("Save manager");
-                    ui.vertical(|ui| {
-                        if let Some(path) = self.selected_saves_dir() {
-                            ui.label(muted(format!("Save folder: {}", path.display())));
-                        } else {
-                            ui.label(muted("Install and select a version to manage its saves."));
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            if button(ui, "Export saves").clicked() {
-                                acts.push(Act::ExportSaves);
-                            }
-                            if button(ui, "Import saves…").clicked() {
-                                acts.push(Act::ImportSaves);
-                            }
-                            if button(ui, "Open save folder").clicked() {
-                                acts.push(Act::OpenSaves);
-                            }
-                        });
-                        ui.label(muted("Windows and Linux use <Larp directory>/data/7952987A/saves. Imports replace files with the same names."));
-                    });
-                    ui.end_row();
-
                     ui.label("Logs");
                     ui.vertical(|ui| {
                         egui::ComboBox::from_id_salt("log_level").selected_text(format!("Log level: {}", self.cfg.log_level)).show_ui(ui, |ui| {
@@ -2973,6 +3300,9 @@ impl App {
         }
         if versions_path_before != self.cfg.versions_path {
             self.refresh_installed();
+        }
+        if repo_before != self.active_repo() {
+            self.repository_warning = "The release repository changed. Refresh the Versions page and verify the new source before installing.".into();
         }
     }
 
@@ -3314,13 +3644,20 @@ impl App {
                             .corner_radius(8)
                             .show(ui, |ui| {
                                 ui.label(RichText::new("Optional Windows integrations").size(17.0).strong());
-                                ui.label(muted("Downloads the latest packages from the official GitHub releases, verifies the supplied SHA-256 digest, and backs up replaced files."));
+                                ui.label(muted("Third-party DLLs are disabled by default. Enable this safety switch before selecting Streamline, OptiScaler, or MFG Unlocker."));
                                 ui.add_space(6.0);
                                 ui.add_enabled_ui(can_edit, |ui| {
+                                    ui.checkbox(&mut self.cfg.third_party_integrations, "Allow third-party integrations");
+                                });
+                                let integrations_allowed = self.cfg.third_party_integrations;
+                                ui.add_enabled_ui(can_edit && integrations_allowed, |ui| {
                                     ui.checkbox(&mut self.cfg.streamline_enabled, "Enable NVIDIA Streamline");
                                     ui.checkbox(&mut self.cfg.optiscaler_enabled, "Enable OptiScaler");
                                     ui.checkbox(&mut self.cfg.mfg_enabled, "Enable MFG Unlocker");
                                 });
+                                if !integrations_allowed {
+                                    ui.label(RichText::new("Optional tools remain inactive until you explicitly enable them here.").color(WARN).size(12.5));
+                                }
                                 ui.horizontal_wrapped(|ui| {
                                     let can_install = integration_root.is_some()
                                         && self.running.is_none()
@@ -3392,60 +3729,6 @@ impl App {
         });
     }
 
-    fn page_guides(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
-        egui::CentralPanel::default()
-            .frame(page_frame(18, self.cfg.modern_ui))
-            .show(ctx, |ui| {
-            page_heading(
-                ui,
-                "Guides",
-                "Step-by-step help for Streamline, MFG Unlocker, and OptiScaler setups.",
-                self.accent(),
-                self.cfg.modern_ui,
-            );
-            if !cfg!(windows) {
-                ui.label(RichText::new("These guides apply to the Windows LARP build.").color(WARN));
-            }
-            ui.label(muted("The launcher does not download or bundle third-party DLLs. Use official project releases and keep your own copies."));
-            ui.add_space(8.0);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                guide_card(ui, "Streamline — smoother DLSS frame generation", "NVIDIA RTX cards", self.cfg.modern_ui, |ui| {
-                    ui.label("1. Download Streamline and open its bin\\x64 folder.");
-                    ui.label("2. Create Larp\\bin\\streamline and copy the runtime DLLs there:");
-                    ui.label(muted("sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll, nvngx_dlssg.dll"));
-                    ui.label("3. Add this to Larp\\user.ps1 (copy user.example.ps1 first):");
-                    ui.code("$env:LARP_FG_BACKEND = 'streamline'\n$env:LARP_STREAMLINE_DIR = (Join-Path $PSScriptRoot 'bin\\streamline')");
-                    if button(ui, "Open Streamline releases").clicked() {
-                        acts.push(Act::OpenUrl("https://github.com/NVIDIA-RTX/Streamline/releases".into()));
-                    }
-                });
-                guide_card(ui, "MFG Unlocker — multi-frame generation", "RTX 20/30: usually with OptiScaler; RTX 40/50: check native support first", self.cfg.modern_ui, |ui| {
-                    ui.label("Use your own MFG Unlocker files. Put winmm.dll or MFGUnlocker.dll in Larp\\mfg, or follow the tool's documented install location.");
-                    ui.label("For an explicit opt-in, add:");
-                    ui.code("$env:LARP_MFG_UNLOCKER = '1'");
-                    ui.label(RichText::new("On RTX 20/30, an external unlocker can interfere with DLSS upscaling. If unstable, disable it and test again.").color(WARN));
-                    ui.label(muted("RTX 40/50 may support native MFG; enable the game's F10 frame-generation option and restart."));
-                    if button(ui, "Open LARP environment docs").clicked() {
-                        acts.push(Act::OpenUrl("https://github.com/larpcity/larp/blob/main/docs/environment-variables.md".into()));
-                    }
-                });
-                guide_card(ui, "OptiScaler / OptiFiner — upscaler and frame-generation bridge", "Supported NVIDIA RTX setups", self.cfg.modern_ui, |ui| {
-                    ui.label("Install the tool beside the LARP/game executable using its own documentation. Do not mix DLLs from different releases.");
-                    ui.label("For RTX 20/30 multi-frame generation, the usual combination is OptiScaler + Streamline + MFG Unlocker.");
-                    ui.label("Keep personal settings in Larp\\user.ps1 or user.env so launcher updates do not overwrite them.");
-                    ui.code("$env:LARP_FG_BACKEND = 'streamline'\n$env:LARP_MFG_UNLOCKER = '1'");
-                    ui.label(RichText::new("If DLSS disappears or the game crashes, remove the newest DLL and test one component at a time.").color(WARN));
-                });
-                guide_card(ui, "Quick diagnosis", "Use Logs after each change", self.cfg.modern_ui, |ui| {
-                    ui.label("1. Change one tool or environment variable at a time.");
-                    ui.label("2. Restart LARP after changing DLLs or user.ps1.");
-                    ui.label("3. Check Logs for Streamline, DLSS-G, NGX, MFG, and missing-DLL messages.");
-                    ui.label("4. When asking for help, include GPU model, driver, Windows version, multiplier, and relevant log lines.");
-                });
-            });
-        });
-    }
-
     fn page_logs(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         egui::CentralPanel::default()
             .frame(page_frame(24, self.cfg.modern_ui))
@@ -3509,6 +3792,19 @@ impl App {
                 "Without it ray tracing stays off and the world can render black. Run setup now?".into(),
                 vec![("Run setup", Some(self.accent()), 1), ("Play anyway", None, 2), ("Cancel", None, 0)],
             ),
+            Dialog::FirstRunSetup => (
+                "Welcome to LARP Launcher".into(),
+                format!(
+                    "This {} build detected: {}. The launcher will filter releases for your platform, verify SHA-256 checksums before installing, and keep installs reversible. You can choose the game folder, versions folder, and Linux Proton settings at any time.",
+                    platform_label(),
+                    self.gpu.name
+                ),
+                vec![
+                    ("Open Settings", Some(self.accent()), 1),
+                    ("Use defaults", None, 2),
+                    ("Skip", None, 0),
+                ],
+            ),
             Dialog::ConfirmQuit(x) => ("Quit launcher".into(), x.clone(), vec![("Quit", Some(RED), 1), ("Stay", None, 0)]),
         };
         let mut choice: Option<u8> = None;
@@ -3549,6 +3845,13 @@ impl App {
             }
             (Some(1), Dialog::SetupFirst) => self.run_setup(false),
             (Some(2), Dialog::SetupFirst) => self.launch_game(),
+            (Some(1), Dialog::FirstRunSetup) => {
+                self.cfg.setup_completed = true;
+                self.page = Page::Settings;
+            }
+            (Some(2), Dialog::FirstRunSetup) | (Some(0), Dialog::FirstRunSetup) => {
+                self.cfg.setup_completed = true;
+            }
             (Some(1), Dialog::ConfirmQuit(_)) => {
                 self.allow_close = true;
                 if let Some(j) = &self.job {
@@ -3595,9 +3898,9 @@ impl eframe::App for App {
         match self.page {
             Page::Play => self.page_play(ctx, &mut acts),
             Page::Versions => self.page_versions(ctx, &mut acts),
+            Page::Saves => self.page_saves(ctx, &mut acts),
             Page::Settings => self.page_settings(ctx, &mut acts),
             Page::GameSettings => self.page_game_settings(ctx, &mut acts),
-            Page::Guides => self.page_guides(ctx, &mut acts),
             Page::Logs => self.page_logs(ctx, &mut acts),
         }
         self.dialogs(ctx);
@@ -3614,8 +3917,8 @@ impl eframe::App for App {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 680.0])
-            .with_min_inner_size([1000.0, 580.0])
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([1100.0, 650.0])
             .with_title("LARP Launcher")
             .with_app_id("larp-launcher"),
         ..Default::default()

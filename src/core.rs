@@ -308,6 +308,10 @@ pub struct Config {
     pub log_to_file: bool,
     /// True uses the current modern UI; false keeps the compact classic UI.
     pub modern_ui: bool,
+    /// First-run setup has been acknowledged by the user.
+    pub setup_completed: bool,
+    /// Third-party DLL integrations are always opt-in and disabled by default.
+    pub third_party_integrations: bool,
 }
 
 impl Default for Config {
@@ -331,6 +335,8 @@ impl Default for Config {
             log_level: "info".into(),
             log_to_file: true,
             modern_ui: true,
+            setup_completed: false,
+            third_party_integrations: false,
         }
     }
 }
@@ -478,6 +484,127 @@ pub fn import_saves(archive_path: &Path, destination: &Path) -> Result<usize, St
     Ok(count)
 }
 
+#[derive(Clone, Debug)]
+pub struct SaveSnapshot {
+    pub path: PathBuf,
+    pub created: u64,
+    pub size: u64,
+    pub files: usize,
+}
+
+pub fn save_snapshots_dir(channel: &str, version: &str) -> PathBuf {
+    data_home()
+        .join("larp-launcher")
+        .join("save-snapshots")
+        .join(if channel == "neo" { "neo" } else { "regular" })
+        .join(safe_dir_name(version))
+}
+
+/// Store a complete, dated save snapshot. This is used automatically before
+/// imports/restores and can also be started manually from the Save Manager.
+pub fn snapshot_saves(
+    source: &Path,
+    channel: &str,
+    version: &str,
+    label: &str,
+) -> Result<SaveSnapshot, String> {
+    if !source.is_dir() {
+        return Err(format!("Save folder does not exist: {}", source.display()));
+    }
+    let created = now_secs();
+    let dir = save_snapshots_dir(channel, version);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{}-{}.zip", safe_dir_name(label), created));
+    let files = export_saves(source, &path).map_err(|e| e.to_string())?;
+    let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+    Ok(SaveSnapshot {
+        path,
+        created,
+        size,
+        files,
+    })
+}
+
+pub fn list_save_snapshots(channel: &str, version: &str) -> Vec<SaveSnapshot> {
+    let dir = save_snapshots_dir(channel, version);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut snapshots = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            (path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+                && path.is_file())
+            .then(|| {
+                let metadata = entry.metadata().ok();
+                let created = metadata
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                SaveSnapshot {
+                    size: metadata.map(|m| m.len()).unwrap_or(0),
+                    path,
+                    created,
+                    files: 0,
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    snapshots.sort_by(|a, b| b.created.cmp(&a.created).then(b.path.cmp(&a.path)));
+    snapshots
+}
+
+/// Replace the current save folder with a snapshot. The caller creates a
+/// safety snapshot first; this function validates the archive before touching
+/// the destination.
+pub fn restore_saves(archive_path: &Path, destination: &Path) -> Result<usize, String> {
+    let temp = std::env::temp_dir().join(format!(
+        "larp-save-restore-{}-{}",
+        now_secs(),
+        std::process::id()
+    ));
+    let result = (|| -> Result<usize, String> {
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
+        let count = import_saves(archive_path, &temp)?;
+        fs::create_dir_all(destination).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(destination)
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+            } else {
+                fs::remove_file(path).map_err(|e| e.to_string())?;
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let noop = |_: &str, _: u64, _: u64| {};
+        let mut done = 0;
+        copy_tree(
+            &temp,
+            destination,
+            &mut done,
+            dir_size(&temp),
+            &noop,
+            &cancel,
+        )
+        .map_err(|e| match e {
+            InstallError::Cancelled => "Restore cancelled.".into(),
+            InstallError::Failed(s) => s,
+        })?;
+        Ok(count)
+    })();
+    let _ = fs::remove_dir_all(&temp);
+    result
+}
+
 // ------------------------------------------------------------------ formatting
 
 pub fn fmt_size(n: u64) -> String {
@@ -511,6 +638,31 @@ pub fn fmt_date(iso: &str) -> String {
     iso.chars().take(10).collect()
 }
 
+pub fn fmt_timestamp(secs: u64) -> String {
+    if secs == 0 {
+        return "never".into();
+    }
+    let days = (secs / 86_400) as i64;
+    let seconds = secs % 86_400;
+    // Civil date conversion from a Unix day count; this avoids a platform-
+    // specific date library while keeping the UI identical on Linux/Windows.
+    let z = days + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        seconds / 3600,
+        (seconds / 60) % 60
+    )
+}
+
 pub fn safe_dir_name(tag: &str) -> String {
     let s: String = tag
         .chars()
@@ -539,6 +691,8 @@ pub struct Asset {
     pub url: String,
     pub size: u64,
     pub sha256: String,
+    #[serde(default)]
+    pub checksum_url: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -556,7 +710,7 @@ pub struct Release {
     pub neo: bool,
 }
 
-fn parse_asset(a: &serde_json::Value) -> Asset {
+fn parse_asset_with_checksum(a: &serde_json::Value, checksum_url: Option<String>) -> Asset {
     let digest = a["digest"].as_str().unwrap_or("").to_ascii_lowercase();
     Asset {
         name: a["name"].as_str().unwrap_or("").to_string(),
@@ -567,7 +721,32 @@ fn parse_asset(a: &serde_json::Value) -> Asset {
             .to_string(),
         size: a["size"].as_u64().unwrap_or(0),
         sha256: digest.strip_prefix("sha256:").unwrap_or("").to_string(),
+        checksum_url: checksum_url.unwrap_or_default(),
     }
+}
+
+fn parse_asset(a: &serde_json::Value) -> Asset {
+    parse_asset_with_checksum(a, None)
+}
+
+fn sidecar_url(name: &str, assets: &[serde_json::Value]) -> Option<String> {
+    let name = name.to_ascii_lowercase();
+    let wanted = [
+        format!("{name}.sha256"),
+        format!("{name}.sha256sum"),
+        format!("{name}.sha256.txt"),
+    ];
+    assets.iter().find_map(|asset| {
+        let candidate = asset["name"].as_str()?.to_ascii_lowercase();
+        if wanted.iter().any(|w| w == &candidate) {
+            asset["browser_download_url"]
+                .as_str()
+                .or_else(|| asset["download_url"].as_str())
+                .map(str::to_owned)
+        } else {
+            None
+        }
+    })
 }
 
 fn asset_is_windows(name: &str) -> bool {
@@ -619,7 +798,7 @@ fn parse_release(r: &serde_json::Value, neo: bool) -> Option<Release> {
         if !gpu_match {
             continue;
         }
-        let asset = parse_asset(a);
+        let asset = parse_asset_with_checksum(a, sidecar_url(&name, assets));
         if asset.url.is_empty() {
             continue;
         }
@@ -852,6 +1031,8 @@ pub struct ReleaseCache {
     pub platform: String,
     #[serde(default)]
     pub gpu: String,
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1112,6 +1293,10 @@ pub struct VersionMeta {
     pub copied_from: String,
     /// Name of the zip that was applied.
     pub package: String,
+    /// Portable timestamps and size used by the installed-version manager.
+    pub installed_at: u64,
+    pub last_used: u64,
+    pub size: u64,
 }
 
 #[derive(Clone)]
@@ -1119,6 +1304,12 @@ pub struct Installed {
     pub meta: VersionMeta,
     pub dir: PathBuf,
     pub root_dir: PathBuf,
+}
+
+pub fn mark_version_used(installed: &Installed) -> io::Result<()> {
+    let mut meta = installed.meta.clone();
+    meta.last_used = now_secs();
+    write_json(&installed.dir.join("version.json"), &meta)
 }
 
 #[cfg(test)]
@@ -1267,8 +1458,32 @@ pub type Progress<'a> = &'a dyn Fn(&str, u64, u64);
 pub fn free_space(p: &Path) -> Option<u64> {
     #[cfg(windows)]
     {
-        let _ = p;
-        return None;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                directory: *const u16,
+                available: *mut u64,
+                total: *mut u64,
+                free: *mut u64,
+            ) -> i32;
+        }
+        let mut path = p.to_path_buf();
+        while !path.exists() {
+            let Some(parent) = path.parent() else { break };
+            if parent == path {
+                break;
+            }
+            path = parent.to_path_buf();
+        }
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut available = 0;
+        let mut total = 0;
+        let mut free = 0;
+        let ok =
+            unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) };
+        return (ok != 0).then_some(available);
     }
     #[cfg(not(windows))]
     {
@@ -1339,6 +1554,34 @@ fn download(
     progress: Progress,
     cancel: &AtomicBool,
 ) -> Result<(), InstallError> {
+    let expected = if asset.sha256.trim().is_empty() {
+        let url = asset.checksum_url.trim();
+        if url.is_empty() {
+            return Err(InstallError::Failed(format!(
+                "The release asset {} has no SHA-256 checksum. Installation was stopped for safety.",
+                asset.name
+            )));
+        }
+        let text = agent()
+            .get(url)
+            .call()
+            .map_err(|e| InstallError::Failed(http_error(e, "The release checksum")))?
+            .into_string()
+            .map_err(|e| {
+                InstallError::Failed(format!("Could not read the release checksum: {e}"))
+            })?;
+        text.split_whitespace()
+            .map(|token| token.trim_matches(|c: char| !c.is_ascii_hexdigit()))
+            .find(|token| token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+            .ok_or_else(|| {
+                InstallError::Failed(
+                    "The release checksum file did not contain a SHA-256 digest.".into(),
+                )
+            })?
+    } else {
+        asset.sha256.to_ascii_lowercase()
+    };
     let resp = agent()
         .get(&asset.url)
         .set("Accept", "application/octet-stream")
@@ -1375,7 +1618,7 @@ fn download(
     if total > 0 && done != total {
         return Err("The download stopped early. Try again.".into());
     }
-    if !asset.sha256.is_empty() && format!("{:x}", hasher.finalize()) != asset.sha256 {
+    if format!("{:x}", hasher.finalize()) != expected {
         return Err("The downloaded file does not match GitHub's checksum. Try again.".into());
     }
     Ok(())
@@ -2110,6 +2353,9 @@ pub fn install_in(
             root: root_name.into(),
             copied_from: base.map(|b| b.meta.tag.clone()).unwrap_or_default(),
             package: pkg.name.clone(),
+            installed_at: now_secs(),
+            last_used: 0,
+            size: dir_size(&root),
         };
         write_json(&staging.join("version.json"), &meta)?;
         fs::rename(&staging, &final_dir)?;
