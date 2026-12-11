@@ -7,14 +7,22 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DEFAULT_REPO: &str = "https://git.gtahub.st/gamingwithhomie69/larpcity";
-pub const DEFAULT_NEO_REPO: &str = "https://git.gtahub.st/gamingwithhomie69/larpcity-neo-full";
+/// Primary regular LARP release source.
+pub const DEFAULT_REPO: &str = "https://github.com/larpcity/larp";
+/// Fallback regular LARP release source used when GitHub is unavailable.
+pub const BACKUP_REPO: &str = "https://git.larpcity.xyz/larpcity/larp";
+/// Primary LARP Neo release source.
+pub const DEFAULT_NEO_REPO: &str = "https://github.com/larpcity/larpcity-neo";
+/// Fallback LARP Neo release source used when GitHub is unavailable.
+pub const BACKUP_NEO_REPO: &str = "https://git.larpcity.xyz/larpcity/larpcity-neo";
+pub const LAUNCHER_REPO: &str = "C650Server/larpcity-launcher";
 pub const GAME_EXE_NAME: &str = "game_scarlett_master.exe";
 
 #[derive(Clone, Debug, Default)]
@@ -53,6 +61,23 @@ pub fn setup_script_name() -> &'static str {
     } else {
         "setup.sh"
     }
+}
+
+/// Build arguments for running a Windows batch script. The script and its
+/// arguments stay as separate raw Windows arguments so Rust can apply the
+/// correct process-level quoting. Embedding quotes inside the `/C` argument
+/// makes `cmd.exe` receive literal `\"` characters.
+pub fn windows_script_command(script: &Path, args: &[String]) -> Vec<String> {
+    let mut command = vec![
+        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()),
+        "/D".into(),
+        "/S".into(),
+        "/C".into(),
+        "call".into(),
+        script.to_string_lossy().into_owned(),
+    ];
+    command.extend(args.iter().cloned());
+    command
 }
 
 pub fn detect_gpu() -> GpuInfo {
@@ -132,6 +157,7 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+#[cfg(not(windows))]
 fn xdg(var: &str, fallback: &[&str]) -> PathBuf {
     match std::env::var_os(var) {
         Some(v) if !v.is_empty() && Path::new(&v).is_absolute() => PathBuf::from(v),
@@ -140,10 +166,30 @@ fn xdg(var: &str, fallback: &[&str]) -> PathBuf {
 }
 
 pub fn config_home() -> PathBuf {
-    xdg("XDG_CONFIG_HOME", &[".config"])
+    #[cfg(windows)]
+    {
+        return std::env::var_os("APPDATA")
+            .filter(|value| Path::new(value).is_absolute())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join("AppData").join("Roaming"));
+    }
+    #[cfg(not(windows))]
+    {
+        xdg("XDG_CONFIG_HOME", &[".config"])
+    }
 }
 pub fn data_home() -> PathBuf {
-    xdg("XDG_DATA_HOME", &[".local", "share"])
+    #[cfg(windows)]
+    {
+        return std::env::var_os("LOCALAPPDATA")
+            .filter(|value| Path::new(value).is_absolute())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join("AppData").join("Local"));
+    }
+    #[cfg(not(windows))]
+    {
+        xdg("XDG_DATA_HOME", &[".local", "share"])
+    }
 }
 pub fn config_file() -> PathBuf {
     config_home().join("larp-launcher").join("config.json")
@@ -151,11 +197,34 @@ pub fn config_file() -> PathBuf {
 pub fn versions_dir() -> PathBuf {
     data_home().join("larp-launcher").join("versions")
 }
+
+/// Resolve the user-selected parent folder for installed versions. An empty
+/// setting keeps the launcher in its platform-native default location.
+pub fn versions_storage_root(setting: &str) -> PathBuf {
+    let path = PathBuf::from(setting.trim());
+    if !setting.trim().is_empty() && path.is_absolute() {
+        path
+    } else {
+        versions_dir()
+    }
+}
+
+pub fn versions_dir_for_setting(setting: &str, neo: bool) -> PathBuf {
+    versions_storage_root(setting).join(if neo { "neo" } else { "regular" })
+}
+
 pub fn versions_dir_for(neo: bool) -> PathBuf {
     versions_dir().join(if neo { "neo" } else { "regular" })
 }
 pub fn cache_dir() -> PathBuf {
-    xdg("XDG_CACHE_HOME", &[".cache"]).join("larp-launcher")
+    #[cfg(windows)]
+    {
+        data_home().join("larp-launcher").join("cache")
+    }
+    #[cfg(not(windows))]
+    {
+        xdg("XDG_CACHE_HOME", &[".cache"]).join("larp-launcher")
+    }
 }
 pub fn releases_cache() -> PathBuf {
     cache_dir().join("releases.json")
@@ -187,6 +256,31 @@ pub fn write_json<T: Serialize>(path: &Path, data: &T) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+/// Older Windows launcher builds incorrectly used the Linux-style
+/// `%USERPROFILE%\\.local\\share` and `%USERPROFILE%\\.config` folders.
+/// Move those folders to the native Windows locations when possible. If a
+/// move is not possible, version discovery still checks the legacy location.
+#[cfg(windows)]
+fn migrate_windows_legacy_paths() {
+    let old_data = home().join(".local").join("share").join("larp-launcher");
+    let new_data = data_home().join("larp-launcher");
+    if old_data.is_dir() && !new_data.exists() {
+        if let Some(parent) = new_data.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::rename(&old_data, &new_data);
+    }
+
+    let old_config = home().join(".config").join("larp-launcher");
+    let new_config = config_home().join("larp-launcher");
+    if old_config.is_dir() && !new_config.exists() {
+        if let Some(parent) = new_config.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::rename(old_config, new_config);
+    }
+}
+
 // ------------------------------------------------------------------ config
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -203,10 +297,21 @@ pub struct Config {
     pub minimize_on_play: bool,
     pub mfg_enabled: bool,
     pub mfg_dll_path: String,
+    pub streamline_enabled: bool,
+    pub optiscaler_enabled: bool,
     pub neo_enabled: bool,
+    /// Optional parent folder for installed versions. Empty uses the default
+    /// platform data folder; channel subfolders are added automatically.
+    pub versions_path: String,
     pub neo_repo: String,
     pub log_level: String,
     pub log_to_file: bool,
+    /// True uses the current modern UI; false keeps the compact classic UI.
+    pub modern_ui: bool,
+    /// First-run setup has been acknowledged by the user.
+    pub setup_completed: bool,
+    /// Third-party DLL integrations are always opt-in and disabled by default.
+    pub third_party_integrations: bool,
 }
 
 impl Default for Config {
@@ -222,15 +327,23 @@ impl Default for Config {
             minimize_on_play: false,
             mfg_enabled: false,
             mfg_dll_path: String::new(),
+            streamline_enabled: false,
+            optiscaler_enabled: false,
             neo_enabled: false,
+            versions_path: String::new(),
             neo_repo: DEFAULT_NEO_REPO.into(),
             log_level: "info".into(),
             log_to_file: true,
+            modern_ui: true,
+            setup_completed: false,
+            third_party_integrations: false,
         }
     }
 }
 
 pub fn load_config() -> Config {
+    #[cfg(windows)]
+    migrate_windows_legacy_paths();
     let mut cfg: Config = fs::read_to_string(config_file())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -240,20 +353,24 @@ pub fn load_config() -> Config {
     }
     if cfg.repo.trim().is_empty()
         || matches!(
-            cfg.repo.trim(),
+            cfg.repo.trim().trim_end_matches('/'),
             "larpcity/larp"
                 | "https://github.com/larpcity/larp"
                 | "https://github.com/larpcity/larp.git"
+                | "https://git.gtahub.st/gamingwithhomie69/larpcity"
+                | "https://git.larpcity.xyz/larpcity/larp"
         )
     {
         cfg.repo = DEFAULT_REPO.into();
     }
     if cfg.neo_repo.trim().is_empty()
         || matches!(
-            cfg.neo_repo.trim(),
+            cfg.neo_repo.trim().trim_end_matches('/'),
             "larpcity/larpcity-neo"
                 | "https://github.com/larpcity/larpcity-neo"
                 | "https://github.com/larpcity/larpcity-neo.git"
+                | "https://git.gtahub.st/gamingwithhomie69/larpcity-neo-full"
+                | "https://git.larpcity.xyz/larpcity/larpcity-neo"
         )
     {
         cfg.neo_repo = DEFAULT_NEO_REPO.into();
@@ -367,6 +484,127 @@ pub fn import_saves(archive_path: &Path, destination: &Path) -> Result<usize, St
     Ok(count)
 }
 
+#[derive(Clone, Debug)]
+pub struct SaveSnapshot {
+    pub path: PathBuf,
+    pub created: u64,
+    pub size: u64,
+    pub files: usize,
+}
+
+pub fn save_snapshots_dir(channel: &str, version: &str) -> PathBuf {
+    data_home()
+        .join("larp-launcher")
+        .join("save-snapshots")
+        .join(if channel == "neo" { "neo" } else { "regular" })
+        .join(safe_dir_name(version))
+}
+
+/// Store a complete, dated save snapshot. This is used automatically before
+/// imports/restores and can also be started manually from the Save Manager.
+pub fn snapshot_saves(
+    source: &Path,
+    channel: &str,
+    version: &str,
+    label: &str,
+) -> Result<SaveSnapshot, String> {
+    if !source.is_dir() {
+        return Err(format!("Save folder does not exist: {}", source.display()));
+    }
+    let created = now_secs();
+    let dir = save_snapshots_dir(channel, version);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{}-{}.zip", safe_dir_name(label), created));
+    let files = export_saves(source, &path).map_err(|e| e.to_string())?;
+    let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+    Ok(SaveSnapshot {
+        path,
+        created,
+        size,
+        files,
+    })
+}
+
+pub fn list_save_snapshots(channel: &str, version: &str) -> Vec<SaveSnapshot> {
+    let dir = save_snapshots_dir(channel, version);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut snapshots = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            (path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+                && path.is_file())
+            .then(|| {
+                let metadata = entry.metadata().ok();
+                let created = metadata
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                SaveSnapshot {
+                    size: metadata.map(|m| m.len()).unwrap_or(0),
+                    path,
+                    created,
+                    files: 0,
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    snapshots.sort_by(|a, b| b.created.cmp(&a.created).then(b.path.cmp(&a.path)));
+    snapshots
+}
+
+/// Replace the current save folder with a snapshot. The caller creates a
+/// safety snapshot first; this function validates the archive before touching
+/// the destination.
+pub fn restore_saves(archive_path: &Path, destination: &Path) -> Result<usize, String> {
+    let temp = std::env::temp_dir().join(format!(
+        "larp-save-restore-{}-{}",
+        now_secs(),
+        std::process::id()
+    ));
+    let result = (|| -> Result<usize, String> {
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
+        let count = import_saves(archive_path, &temp)?;
+        fs::create_dir_all(destination).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(destination)
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+            } else {
+                fs::remove_file(path).map_err(|e| e.to_string())?;
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let noop = |_: &str, _: u64, _: u64| {};
+        let mut done = 0;
+        copy_tree(
+            &temp,
+            destination,
+            &mut done,
+            dir_size(&temp),
+            &noop,
+            &cancel,
+        )
+        .map_err(|e| match e {
+            InstallError::Cancelled => "Restore cancelled.".into(),
+            InstallError::Failed(s) => s,
+        })?;
+        Ok(count)
+    })();
+    let _ = fs::remove_dir_all(&temp);
+    result
+}
+
 // ------------------------------------------------------------------ formatting
 
 pub fn fmt_size(n: u64) -> String {
@@ -400,6 +638,31 @@ pub fn fmt_date(iso: &str) -> String {
     iso.chars().take(10).collect()
 }
 
+pub fn fmt_timestamp(secs: u64) -> String {
+    if secs == 0 {
+        return "never".into();
+    }
+    let days = (secs / 86_400) as i64;
+    let seconds = secs % 86_400;
+    // Civil date conversion from a Unix day count; this avoids a platform-
+    // specific date library while keeping the UI identical on Linux/Windows.
+    let z = days + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        seconds / 3600,
+        (seconds / 60) % 60
+    )
+}
+
 pub fn safe_dir_name(tag: &str) -> String {
     let s: String = tag
         .chars()
@@ -421,13 +684,15 @@ pub fn safe_dir_name(tag: &str) -> String {
 
 // ------------------------------------------------------------------ releases
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Asset {
     pub name: String,
     pub url: String,
     pub size: u64,
     pub sha256: String,
+    #[serde(default)]
+    pub checksum_url: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -445,7 +710,7 @@ pub struct Release {
     pub neo: bool,
 }
 
-fn parse_asset(a: &serde_json::Value) -> Asset {
+fn parse_asset_with_checksum(a: &serde_json::Value, checksum_url: Option<String>) -> Asset {
     let digest = a["digest"].as_str().unwrap_or("").to_ascii_lowercase();
     Asset {
         name: a["name"].as_str().unwrap_or("").to_string(),
@@ -456,7 +721,32 @@ fn parse_asset(a: &serde_json::Value) -> Asset {
             .to_string(),
         size: a["size"].as_u64().unwrap_or(0),
         sha256: digest.strip_prefix("sha256:").unwrap_or("").to_string(),
+        checksum_url: checksum_url.unwrap_or_default(),
     }
+}
+
+fn parse_asset(a: &serde_json::Value) -> Asset {
+    parse_asset_with_checksum(a, None)
+}
+
+fn sidecar_url(name: &str, assets: &[serde_json::Value]) -> Option<String> {
+    let name = name.to_ascii_lowercase();
+    let wanted = [
+        format!("{name}.sha256"),
+        format!("{name}.sha256sum"),
+        format!("{name}.sha256.txt"),
+    ];
+    assets.iter().find_map(|asset| {
+        let candidate = asset["name"].as_str()?.to_ascii_lowercase();
+        if wanted.iter().any(|w| w == &candidate) {
+            asset["browser_download_url"]
+                .as_str()
+                .or_else(|| asset["download_url"].as_str())
+                .map(str::to_owned)
+        } else {
+            None
+        }
+    })
 }
 
 fn asset_is_windows(name: &str) -> bool {
@@ -508,7 +798,7 @@ fn parse_release(r: &serde_json::Value, neo: bool) -> Option<Release> {
         if !gpu_match {
             continue;
         }
-        let asset = parse_asset(a);
+        let asset = parse_asset_with_checksum(a, sidecar_url(&name, assets));
         if asset.url.is_empty() {
             continue;
         }
@@ -574,24 +864,96 @@ fn http_error(e: ureq::Error, what: &str) -> String {
     }
 }
 
+/// Returns the release sources in priority order. The built-in sources use the
+/// original GitHub repositories first and the current release server second.
+/// A custom repository entered by the user is used on its own.
+pub fn release_sources(repo: &str, neo: bool) -> Vec<String> {
+    let primary = if neo { DEFAULT_NEO_REPO } else { DEFAULT_REPO };
+    let backup = if neo { BACKUP_NEO_REPO } else { BACKUP_REPO };
+    let configured = repo.trim().trim_end_matches('/');
+    let managed = configured.is_empty()
+        || if neo {
+            matches!(
+                configured,
+                "larpcity/larpcity-neo"
+                    | "https://github.com/larpcity/larpcity-neo"
+                    | "https://github.com/larpcity/larpcity-neo.git"
+                    | "https://git.gtahub.st/gamingwithhomie69/larpcity-neo-full"
+                    | "https://git.larpcity.xyz/larpcity/larpcity-neo"
+            )
+        } else {
+            matches!(
+                configured,
+                "larpcity/larp"
+                    | "https://github.com/larpcity/larp"
+                    | "https://github.com/larpcity/larp.git"
+                    | "https://git.gtahub.st/gamingwithhomie69/larpcity"
+                    | "https://git.larpcity.xyz/larpcity/larp"
+            )
+        };
+    if managed {
+        vec![primary.into(), backup.into()]
+    } else {
+        vec![configured.to_owned()]
+    }
+}
+
+/// Fetch releases from the primary source and automatically try the backup
+/// source when the primary is unreachable or returns an error.
+pub fn fetch_releases_with_fallback(
+    repo: &str,
+    neo: bool,
+) -> Result<(Vec<Release>, String), String> {
+    let sources = release_sources(repo, neo);
+    let mut errors = Vec::new();
+    for source in &sources {
+        match fetch_releases(source) {
+            Ok(releases) => return Ok((releases, source.clone())),
+            Err(error) => errors.push(format!("{source}: {error}")),
+        }
+    }
+    Err(format!(
+        "Could not load releases from the configured sources:\n{}",
+        errors.join("\n")
+    ))
+}
+
 pub fn fetch_releases(repo: &str) -> Result<Vec<Release>, String> {
     let repo = repo.trim().trim_end_matches('/');
     let (api_base, repo_path, html_base) = if let Some(rest) = repo.strip_prefix("https://") {
         let (host, path) = rest
             .split_once('/')
             .ok_or_else(|| format!("Invalid repository URL: {repo}"))?;
+        let path = path
+            .trim_matches('/')
+            .trim_end_matches("/releases")
+            .trim_end_matches(".git")
+            .trim_matches('/');
         if host.is_empty() || path.split('/').filter(|p| !p.is_empty()).count() != 2 {
             return Err(format!("Invalid repository URL: {repo}"));
         }
-        (
-            format!("https://{host}/api/v1"),
-            path.trim_matches('/').to_string(),
-            format!("https://{host}"),
-        )
+        if host.eq_ignore_ascii_case("github.com") {
+            (
+                "https://api.github.com".to_string(),
+                path.to_string(),
+                "https://github.com".to_string(),
+            )
+        } else {
+            (
+                format!("https://{host}/api/v1"),
+                path.to_string(),
+                format!("https://{host}"),
+            )
+        }
     } else if let Some(rest) = repo.strip_prefix("http://") {
         let (host, path) = rest
             .split_once('/')
             .ok_or_else(|| format!("Invalid repository URL: {repo}"))?;
+        let path = path
+            .trim_matches('/')
+            .trim_end_matches("/releases")
+            .trim_end_matches(".git")
+            .trim_matches('/');
         if host.is_empty() || path.split('/').filter(|p| !p.is_empty()).count() != 2 {
             return Err(format!("Invalid repository URL: {repo}"));
         }
@@ -649,7 +1011,7 @@ pub fn fetch_releases(repo: &str) -> Result<Vec<Release>, String> {
             break;
         }
     }
-    let neo = repo_path.ends_with("/larpcity-neo-full");
+    let neo = repo_path.ends_with("/larpcity-neo") || repo_path.ends_with("/larpcity-neo-full");
     let mut rels: Vec<Release> = raw.iter().filter_map(|r| parse_release(r, neo)).collect();
     for rel in &mut rels {
         if rel.url.is_empty() {
@@ -669,6 +1031,249 @@ pub struct ReleaseCache {
     pub platform: String,
     #[serde(default)]
     pub gpu: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LauncherUpdate {
+    pub version: String,
+    pub release_url: String,
+    pub asset: Asset,
+}
+
+/// Installs the currently running Linux launcher into the user's local bin
+/// directory so it can be started as `larp-launcher` from the desktop or shell.
+pub fn install_launcher_to_local_bin() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        return Err("Installing the launcher to ~/.local/bin is only available on Linux.".into());
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let current =
+            std::env::current_exe().map_err(|e| format!("Could not locate the launcher: {e}"))?;
+        let bin_dir = home().join(".local").join("bin");
+        fs::create_dir_all(&bin_dir)
+            .map_err(|e| format!("Could not create {}: {e}", bin_dir.display()))?;
+        let destination = bin_dir.join("larp-launcher");
+        let temporary = bin_dir.join(format!(".larp-launcher-{}.tmp", std::process::id()));
+
+        fs::copy(&current, &temporary).map_err(|e| {
+            format!(
+                "Could not copy the launcher to {}: {e}",
+                temporary.display()
+            )
+        })?;
+        if let Err(error) = fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755)) {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("Could not make the launcher executable: {error}"));
+        }
+        if let Err(error) = fs::rename(&temporary, &destination) {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!(
+                "Could not install the launcher to {}: {error}",
+                destination.display()
+            ));
+        }
+        Ok(destination)
+    }
+}
+
+fn version_tuple(version: &str) -> Option<(u64, u64, u64)> {
+    let version = version
+        .trim()
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()?;
+    let mut parts = version.split('.');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
+}
+
+fn launcher_asset_matches(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let platform = if cfg!(windows) {
+        name.contains("windows") || name.contains("win32") || name.contains("-win")
+    } else {
+        name.contains("linux")
+    };
+    platform && name.contains("larp-launcher") && name.ends_with(".zip")
+}
+
+fn github_auth(req: ureq::Request) -> ureq::Request {
+    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+        if !token.trim().is_empty() {
+            return req.set("Authorization", &format!("Bearer {}", token.trim()));
+        }
+    }
+    req
+}
+
+/// Checks the public launcher repository for a newer stable release.
+pub fn fetch_launcher_update() -> Result<Option<LauncherUpdate>, String> {
+    let url = format!("https://api.github.com/repos/{LAUNCHER_REPO}/releases/latest");
+    let req = github_auth(
+        agent()
+            .get(&url)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28"),
+    );
+    let response = req
+        .call()
+        .map_err(|e| http_error(e, "The launcher update release"))?;
+    let release: serde_json::Value = response
+        .into_json()
+        .map_err(|e| format!("Could not read the launcher update information ({e})."))?;
+    let tag = release["tag_name"]
+        .as_str()
+        .ok_or("The launcher release did not contain a tag.")?
+        .to_string();
+    let version = tag.trim_start_matches('v').to_string();
+    let latest = version_tuple(&version).ok_or("The launcher release has an invalid version.")?;
+    let current =
+        version_tuple(APP_VERSION).ok_or("The installed launcher has an invalid version.")?;
+    if latest <= current {
+        return Ok(None);
+    }
+
+    let asset = release["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|asset| {
+            asset["name"]
+                .as_str()
+                .map(launcher_asset_matches)
+                .unwrap_or(false)
+        })
+        .map(parse_asset)
+        .find(|asset| !asset.url.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Release {tag} has no {} launcher archive.",
+                platform_label()
+            )
+        })?;
+
+    Ok(Some(LauncherUpdate {
+        version,
+        release_url: release["html_url"].as_str().unwrap_or("").to_string(),
+        asset,
+    }))
+}
+
+fn launcher_zip_binary(zip_path: &Path, destination: &Path) -> Result<(), String> {
+    let wanted = if cfg!(windows) {
+        "larp-launcher.exe"
+    } else {
+        "larp-launcher"
+    };
+    let mut zip = zip::ZipArchive::new(File::open(zip_path).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("The launcher update is not a valid ZIP archive ({e})."))?;
+    for index in 0..zip.len() {
+        let mut entry = zip
+            .by_index(index)
+            .map_err(|e| format!("Could not read the launcher update ({e})."))?;
+        if !entry.is_file() {
+            continue;
+        }
+        let Some(path) = entry.enclosed_name() else {
+            return Err("The launcher update contains an unsafe path.".into());
+        };
+        if path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
+        {
+            let mut output = File::create(destination).map_err(|e| e.to_string())?;
+            io::copy(&mut entry, &mut output).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
+    Err(format!("The launcher update does not contain {wanted}."))
+}
+
+#[cfg(not(windows))]
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+/// Downloads and stages a launcher update, then starts a helper that replaces
+/// the running executable after this process exits and launches the new one.
+pub fn install_launcher_update(update: &LauncherUpdate) -> Result<(), String> {
+    let current =
+        std::env::current_exe().map_err(|e| format!("Could not locate the launcher: {e}"))?;
+    let stage = std::env::temp_dir().join(format!(
+        "larp-launcher-update-{}-{}",
+        safe_dir_name(&update.version),
+        now_secs()
+    ));
+    fs::create_dir_all(&stage).map_err(|e| format!("Could not create the update folder: {e}"))?;
+    let archive = stage.join("launcher.zip");
+    let cancel = AtomicBool::new(false);
+    match download(&update.asset, &archive, &|_, _, _| {}, &cancel) {
+        Ok(()) => {}
+        Err(InstallError::Cancelled) => return Err("Launcher update cancelled.".into()),
+        Err(InstallError::Failed(e)) => return Err(e),
+    }
+
+    let new_binary = stage.join(if cfg!(windows) {
+        "larp-launcher.exe"
+    } else {
+        "larp-launcher"
+    });
+    launcher_zip_binary(&archive, &new_binary)?;
+
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+        fs::set_permissions(&new_binary, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("Could not prepare the new launcher: {e}"))?;
+        let script = stage.join("update.sh");
+        let body = format!(
+            "#!/bin/sh\nold={}\nnew={}\npid={}\nwhile kill -0 \"$pid\" 2>/dev/null; do sleep 1; done\ntmp=\"$old.new\"\ncp \"$new\" \"$tmp\" && chmod 755 \"$tmp\" && mv -f \"$tmp\" \"$old\"\nexec \"$old\"\n",
+            shell_quote(&current),
+            shell_quote(&new_binary),
+            std::process::id()
+        );
+        fs::write(&script, body)
+            .map_err(|e| format!("Could not prepare the update helper: {e}"))?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("Could not prepare the update helper: {e}"))?;
+        Command::new("sh")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Could not start the update helper: {e}"))?;
+    }
+
+    #[cfg(windows)]
+    {
+        let script = stage.join("update.cmd");
+        let body = format!(
+            "@echo off\r\nsetlocal\r\nset \"OLD={}\"\r\nset \"NEW={}\"\r\nset \"PID={}\"\r\n:wait\r\ntasklist /FI \"PID eq %PID%\" | findstr /C:\" %PID% \" >nul\r\nif not errorlevel 1 (\r\n  timeout /t 1 /nobreak >nul\r\n  goto wait\r\n)\r\ncopy /y \"%NEW%\" \"%OLD%\" >nul\r\nif errorlevel 1 (\r\n  start \"\" \"%OLD%\"\r\n  del \"%~f0\" >nul 2>nul\r\n  exit /b 1\r\n)\r\nstart \"\" \"%OLD%\"\r\ndel \"%NEW%\" >nul 2>nul\r\ndel \"%~f0\" >nul 2>nul\r\n",
+            current.display(),
+            new_binary.display(),
+            std::process::id()
+        );
+        fs::write(&script, body)
+            .map_err(|e| format!("Could not prepare the update helper: {e}"))?;
+        Command::new("cmd")
+            .args(["/C", "start", "", "/b"])
+            .arg(&script)
+            .spawn()
+            .map_err(|e| format!("Could not start the update helper: {e}"))?;
+    }
+
+    Ok(())
 }
 
 // ------------------------------------------------------------------ installed versions
@@ -688,6 +1293,10 @@ pub struct VersionMeta {
     pub copied_from: String,
     /// Name of the zip that was applied.
     pub package: String,
+    /// Portable timestamps and size used by the installed-version manager.
+    pub installed_at: u64,
+    pub last_used: u64,
+    pub size: u64,
 }
 
 #[derive(Clone)]
@@ -697,12 +1306,42 @@ pub struct Installed {
     pub root_dir: PathBuf,
 }
 
+pub fn mark_version_used(installed: &Installed) -> io::Result<()> {
+    let mut meta = installed.meta.clone();
+    meta.last_used = now_secs();
+    write_json(&installed.dir.join("version.json"), &meta)
+}
+
+#[cfg(test)]
 pub fn installed_versions_for(neo: bool) -> Vec<Installed> {
+    installed_versions_for_path(neo, "")
+}
+
+pub fn installed_versions_for_path(neo: bool, storage_path: &str) -> Vec<Installed> {
     let mut found = Vec::new();
-    let mut dirs = vec![versions_dir_for(neo)];
+    let selected = versions_dir_for_setting(storage_path, neo);
+    let default = versions_dir_for(neo);
+    let mut dirs = vec![selected];
+    if dirs[0] != default {
+        dirs.push(default);
+    }
     if !neo {
         // Versions installed by launcher 2.0.0 and earlier lived directly here.
         dirs.push(versions_dir());
+    }
+    #[cfg(windows)]
+    {
+        // Keep discovering installations if the automatic migration could not
+        // move the old Linux-style folder (for example, due to permissions).
+        let legacy_root = home()
+            .join(".local")
+            .join("share")
+            .join("larp-launcher")
+            .join("versions");
+        dirs.push(legacy_root.join(if neo { "neo" } else { "regular" }));
+        if !neo {
+            dirs.push(legacy_root);
+        }
     }
     for base in dirs {
         let Ok(rd) = fs::read_dir(base) else { continue };
@@ -758,17 +1397,31 @@ pub fn installed_versions() -> Vec<Installed> {
     installed_versions_for(false)
 }
 
-pub fn cleanup_partials() {
+pub fn cleanup_partials_for_path(storage_path: &str) {
     for variant in [false, true] {
-        let Ok(rd) = fs::read_dir(versions_dir_for(variant)) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".zip.part") && name.starts_with('.') {
-                let _ = fs::remove_file(e.path());
-            } else if name.ends_with(".staging") && name.starts_with('.') {
-                let _ = fs::remove_dir_all(e.path());
+        let mut dirs = vec![
+            versions_dir_for_setting(storage_path, variant),
+            versions_dir_for(variant),
+        ];
+        dirs.dedup();
+        #[cfg(windows)]
+        dirs.push(
+            home()
+                .join(".local")
+                .join("share")
+                .join("larp-launcher")
+                .join("versions")
+                .join(if variant { "neo" } else { "regular" }),
+        );
+        for base in dirs {
+            let Ok(rd) = fs::read_dir(base) else { continue };
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".zip.part") && name.starts_with('.') {
+                    let _ = fs::remove_file(e.path());
+                } else if name.ends_with(".staging") && name.starts_with('.') {
+                    let _ = fs::remove_dir_all(e.path());
+                }
             }
         }
     }
@@ -776,6 +1429,7 @@ pub fn cleanup_partials() {
 
 // ------------------------------------------------------------------ installing
 
+#[derive(Debug)]
 pub enum InstallError {
     Cancelled,
     Failed(String),
@@ -804,8 +1458,32 @@ pub type Progress<'a> = &'a dyn Fn(&str, u64, u64);
 pub fn free_space(p: &Path) -> Option<u64> {
     #[cfg(windows)]
     {
-        let _ = p;
-        return None;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                directory: *const u16,
+                available: *mut u64,
+                total: *mut u64,
+                free: *mut u64,
+            ) -> i32;
+        }
+        let mut path = p.to_path_buf();
+        while !path.exists() {
+            let Some(parent) = path.parent() else { break };
+            if parent == path {
+                break;
+            }
+            path = parent.to_path_buf();
+        }
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut available = 0;
+        let mut total = 0;
+        let mut free = 0;
+        let ok =
+            unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) };
+        return (ok != 0).then_some(available);
     }
     #[cfg(not(windows))]
     {
@@ -876,6 +1554,34 @@ fn download(
     progress: Progress,
     cancel: &AtomicBool,
 ) -> Result<(), InstallError> {
+    let expected = if asset.sha256.trim().is_empty() {
+        let url = asset.checksum_url.trim();
+        if url.is_empty() {
+            return Err(InstallError::Failed(format!(
+                "The release asset {} has no SHA-256 checksum. Installation was stopped for safety.",
+                asset.name
+            )));
+        }
+        let text = agent()
+            .get(url)
+            .call()
+            .map_err(|e| InstallError::Failed(http_error(e, "The release checksum")))?
+            .into_string()
+            .map_err(|e| {
+                InstallError::Failed(format!("Could not read the release checksum: {e}"))
+            })?;
+        text.split_whitespace()
+            .map(|token| token.trim_matches(|c: char| !c.is_ascii_hexdigit()))
+            .find(|token| token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+            .ok_or_else(|| {
+                InstallError::Failed(
+                    "The release checksum file did not contain a SHA-256 digest.".into(),
+                )
+            })?
+    } else {
+        asset.sha256.to_ascii_lowercase()
+    };
     let resp = agent()
         .get(&asset.url)
         .set("Accept", "application/octet-stream")
@@ -912,9 +1618,498 @@ fn download(
     if total > 0 && done != total {
         return Err("The download stopped early. Try again.".into());
     }
-    if !asset.sha256.is_empty() && format!("{:x}", hasher.finalize()) != asset.sha256 {
+    if format!("{:x}", hasher.finalize()) != expected {
         return Err("The downloaded file does not match GitHub's checksum. Try again.".into());
     }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ optional Windows integrations
+
+/// Optional third-party integrations that can be installed into a regular
+/// Windows LARP build. These are deliberately opt-in: the launcher never
+/// bundles these DLLs in its own release archive.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IntegrationSelection {
+    pub streamline: bool,
+    pub optiscaler: bool,
+    pub mfg_unlocker: bool,
+}
+
+impl IntegrationSelection {
+    pub fn any(self) -> bool {
+        self.streamline || self.optiscaler || self.mfg_unlocker
+    }
+}
+
+const STREAMLINE_REPO: &str = "NVIDIA-RTX/Streamline";
+const OPTISCALER_REPO: &str = "optiscaler/OptiScaler";
+const MFG_UNLOCKER_REPO: &str = "dashdogy/MFG-Unlocker";
+
+fn latest_integration_asset(
+    repo: &str,
+    description: &str,
+    matches: fn(&str) -> bool,
+) -> Result<Asset, InstallError> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let response = github_auth(
+        agent()
+            .get(&url)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28"),
+    )
+    .call()
+    .map_err(|e| InstallError::Failed(http_error(e, description)))?;
+    let release: serde_json::Value = response.into_json().map_err(|e| {
+        InstallError::Failed(format!("Could not read the {description} metadata ({e})."))
+    })?;
+    release["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|asset| {
+            let name = asset["name"].as_str()?.to_ascii_lowercase();
+            matches(&name).then(|| parse_asset(asset))
+        })
+        .find(|asset| !asset.url.is_empty())
+        .ok_or_else(|| {
+            InstallError::Failed(format!(
+                "The latest {description} release has no supported archive."
+            ))
+        })
+}
+
+fn is_streamline_archive(name: &str) -> bool {
+    name.contains("streamline-sdk")
+        && name.ends_with(".zip")
+        && !name.contains("aarch64")
+        && !name.contains("arm64ec")
+}
+
+fn is_optiscaler_archive(name: &str) -> bool {
+    name.contains("optiscaler") && name.ends_with(".7z")
+}
+
+fn is_mfg_archive(name: &str) -> bool {
+    name.contains("mfgunlocker") && name.ends_with(".zip")
+}
+
+fn backup_existing(target: &Path, root: &Path, backup_root: &Path) -> Result<(), InstallError> {
+    if target.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    let relative = target
+        .strip_prefix(root)
+        .map_err(|_| "Could not calculate the integration backup path.")?;
+    let backup = backup_root.join(relative);
+    if let Some(parent) = backup.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if backup.symlink_metadata().is_ok() {
+        if backup.is_dir() {
+            fs::remove_dir_all(&backup)?;
+        } else {
+            fs::remove_file(&backup)?;
+        }
+    }
+    fs::rename(target, backup)?;
+    Ok(())
+}
+
+fn copy_file_replace(
+    source: &Path,
+    target: &Path,
+    root: &Path,
+    backup_root: &Path,
+    progress: Progress,
+    stage: &str,
+) -> Result<(), InstallError> {
+    let Some(parent) = target.parent() else {
+        return Err("The integration target has no parent folder.".into());
+    };
+    fs::create_dir_all(parent)?;
+    backup_existing(target, root, backup_root)?;
+    fs::copy(source, target)?;
+    let size = source.metadata().map(|m| m.len()).unwrap_or(0);
+    progress(stage, size, size);
+    Ok(())
+}
+
+fn find_named_file(root: &Path, wanted: &str) -> Option<PathBuf> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file_type = entry.file_type().ok()?;
+            if file_type.is_dir() {
+                pending.push(path);
+            } else if file_type.is_file()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(wanted)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn find_named_dir(root: &Path, wanted: &str) -> Option<PathBuf> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = fs::read_dir(&dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file_type = entry.file_type().ok()?;
+            if file_type.is_dir() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(wanted)
+                {
+                    return Some(path);
+                }
+                pending.push(path);
+            }
+        }
+    }
+    None
+}
+
+fn find_zip_file(zip_path: &Path, wanted: &str) -> Result<usize, InstallError> {
+    let mut archive = zip::ZipArchive::new(File::open(zip_path)?)
+        .map_err(|e| format!("The downloaded integration archive is not a valid ZIP ({e})."))?;
+    let mut fallback = None;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|e| format!("Could not read the integration archive ({e})."))?;
+        if entry.is_file()
+            && entry.enclosed_name().is_some_and(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(wanted))
+            })
+        {
+            let path = entry
+                .enclosed_name()
+                .map(|path| path.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            // Streamline archives also contain development and artifact copies
+            // of the same DLLs. Prefer the production bin/x64 copy.
+            if !path.contains("development")
+                && !path.contains("develop_")
+                && !path.contains("debug")
+                && !path.contains("_artifacts/")
+            {
+                return Ok(index);
+            }
+            fallback.get_or_insert(index);
+        }
+    }
+    fallback.ok_or_else(|| format!("The integration archive is missing {wanted}.").into())
+}
+
+fn copy_zip_file(
+    archive_path: &Path,
+    wanted: &str,
+    target: &Path,
+    root: &Path,
+    backup_root: &Path,
+    progress: Progress,
+    stage: &str,
+) -> Result<(), InstallError> {
+    let index = find_zip_file(archive_path, wanted)?;
+    let mut archive = zip::ZipArchive::new(File::open(archive_path)?)
+        .map_err(|e| format!("The downloaded integration archive is not a valid ZIP ({e})."))?;
+    let mut entry = archive
+        .by_index(index)
+        .map_err(|e| format!("Could not read {wanted} from the integration archive ({e})."))?;
+    let size = entry.size();
+    let Some(parent) = target.parent() else {
+        return Err("The integration target has no parent folder.".into());
+    };
+    fs::create_dir_all(parent)?;
+    backup_existing(target, root, backup_root)?;
+    let mut output = File::create(target)?;
+    io::copy(&mut entry, &mut output)?;
+    progress(stage, size, size);
+    Ok(())
+}
+
+fn extract_optiscaler(
+    archive: &Path,
+    destination: &Path,
+    cancel: &AtomicBool,
+    progress: Progress,
+) -> Result<(), InstallError> {
+    check_cancel(cancel)?;
+    progress(
+        "Extracting OptiScaler",
+        0,
+        archive.metadata().map(|m| m.len()).unwrap_or(0),
+    );
+    sevenz_rust::decompress_file(archive, destination)
+        .map_err(|e| format!("Could not extract the OptiScaler archive ({e})."))?;
+    check_cancel(cancel)?;
+    progress("Extracting OptiScaler", 1, 1);
+    Ok(())
+}
+
+fn install_streamline(
+    archive: &Path,
+    root: &Path,
+    backup_root: &Path,
+    progress: Progress,
+) -> Result<(), InstallError> {
+    let destination = root.join("bin").join("streamline");
+    for name in [
+        "sl.interposer.dll",
+        "sl.common.dll",
+        "sl.dlss_g.dll",
+        "sl.reflex.dll",
+        "sl.pcl.dll",
+    ] {
+        copy_zip_file(
+            archive,
+            name,
+            &destination.join(name),
+            root,
+            backup_root,
+            progress,
+            "Installing Streamline",
+        )?;
+    }
+    // Some Streamline releases ship the DLSS-G bridge alongside the runtime;
+    // copy it when present, but do not reject a release that does not include it.
+    if let Ok(index) = find_zip_file(archive, "nvngx_dlssg.dll") {
+        let mut zip = zip::ZipArchive::new(File::open(archive)?)
+            .map_err(|e| format!("The Streamline archive is not a valid ZIP ({e})."))?;
+        let mut entry = zip.by_index(index).map_err(|e| e.to_string())?;
+        let target = destination.join("nvngx_dlssg.dll");
+        let size = entry.size();
+        fs::create_dir_all(&destination)?;
+        backup_existing(&target, root, backup_root)?;
+        let mut output = File::create(target)?;
+        io::copy(&mut entry, &mut output)?;
+        progress("Installing Streamline", size, size);
+    }
+    Ok(())
+}
+
+fn install_optiscaler(
+    archive: &Path,
+    root: &Path,
+    backup_root: &Path,
+    cancel: &AtomicBool,
+    progress: Progress,
+) -> Result<(), InstallError> {
+    let extracted = std::env::temp_dir().join(format!(
+        "larp-launcher-optiscaler-{}-{}",
+        now_secs(),
+        std::process::id()
+    ));
+    let result = (|| -> Result<(), InstallError> {
+        let _ = fs::remove_dir_all(&extracted);
+        fs::create_dir_all(&extracted)?;
+        extract_optiscaler(archive, &extracted, cancel, progress)?;
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin)?;
+        let dll = find_named_file(&extracted, "OptiScaler.dll")
+            .ok_or("The OptiScaler archive is missing OptiScaler.dll.")?;
+        copy_file_replace(
+            &dll,
+            &bin.join("dxgi.dll"),
+            root,
+            backup_root,
+            progress,
+            "Installing OptiScaler",
+        )?;
+        for name in [
+            "libxess_fg.dll",
+            "libxell.dll",
+            "libxess.dll",
+            "libxess_dx11.dll",
+        ] {
+            if let Some(source) = find_named_file(&extracted, name) {
+                copy_file_replace(
+                    &source,
+                    &bin.join(name),
+                    root,
+                    backup_root,
+                    progress,
+                    "Installing OptiScaler",
+                )?;
+            }
+        }
+        // Keep the user's existing OptiScaler.ini; it contains tuning that
+        // should survive an integration update.
+        let ini = bin.join("OptiScaler.ini");
+        if !ini.is_file() {
+            if let Some(source) = find_named_file(&extracted, "OptiScaler.ini") {
+                copy_file_replace(
+                    &source,
+                    &ini,
+                    root,
+                    backup_root,
+                    progress,
+                    "Installing OptiScaler",
+                )?;
+            }
+        }
+        for name in ["D3D12_Optiscaler", "Licenses"] {
+            if let Some(source) = find_named_dir(&extracted, name) {
+                let target = bin.join(name);
+                backup_existing(&target, root, backup_root)?;
+                let mut done = 0;
+                let total = dir_size(&source);
+                copy_tree(&source, &target, &mut done, total, progress, cancel)?;
+            }
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&extracted);
+    result
+}
+
+fn install_mfg_unlocker(
+    archive: &Path,
+    root: &Path,
+    backup_root: &Path,
+    progress: Progress,
+) -> Result<(), InstallError> {
+    copy_zip_file(
+        archive,
+        "MFGUnlocker.dll",
+        &root.join("bin").join("winmm.dll"),
+        root,
+        backup_root,
+        progress,
+        "Installing MFG Unlocker",
+    )
+}
+
+/// Installs selected integrations from the latest official GitHub release of
+/// each project. Existing files are moved to a timestamped backup folder
+/// before replacement. The caller should only expose this on Windows.
+pub fn install_integrations(
+    root: &Path,
+    selection: IntegrationSelection,
+    progress: Progress,
+    cancel: &AtomicBool,
+) -> Result<(), InstallError> {
+    if !selection.any() {
+        return Err("Select at least one integration first.".into());
+    }
+    let temp = std::env::temp_dir().join(format!(
+        "larp-launcher-integrations-{}-{}",
+        now_secs(),
+        std::process::id()
+    ));
+    let result = (|| -> Result<(), InstallError> {
+        fs::create_dir_all(&temp)?;
+        fs::create_dir_all(root)?;
+        let mut downloads: Vec<(&str, Asset, PathBuf)> = Vec::new();
+        if selection.streamline {
+            downloads.push((
+                "Streamline",
+                latest_integration_asset(STREAMLINE_REPO, "Streamline", is_streamline_archive)?,
+                temp.join("streamline.zip"),
+            ));
+        }
+        if selection.optiscaler {
+            downloads.push((
+                "OptiScaler",
+                latest_integration_asset(OPTISCALER_REPO, "OptiScaler", is_optiscaler_archive)?,
+                temp.join("optiscaler.7z"),
+            ));
+        }
+        if selection.mfg_unlocker {
+            downloads.push((
+                "MFG Unlocker",
+                latest_integration_asset(MFG_UNLOCKER_REPO, "MFG Unlocker", is_mfg_archive)?,
+                temp.join("mfg-unlocker.zip"),
+            ));
+        }
+        for (name, asset, path) in &downloads {
+            check_cancel(cancel)?;
+            progress(&format!("Downloading {name}"), 0, asset.size);
+            download(asset, path, progress, cancel)?;
+        }
+        let backup_root = root.join(".larp-launcher-backup").join(format!(
+            "integrations-{}-{}",
+            now_secs(),
+            std::process::id()
+        ));
+        fs::create_dir_all(&backup_root)?;
+        for (name, _asset, path) in &downloads {
+            check_cancel(cancel)?;
+            match *name {
+                "Streamline" => install_streamline(path, root, &backup_root, progress)?,
+                "OptiScaler" => install_optiscaler(path, root, &backup_root, cancel, progress)?,
+                "MFG Unlocker" => install_mfg_unlocker(path, root, &backup_root, progress)?,
+                _ => return Err(format!("Unknown integration: {name}.").into()),
+            }
+        }
+        sync_windows_integrations(root, selection)?;
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&temp);
+    result
+}
+
+/// Writes only the launcher's managed block, leaving user.env lines outside
+/// that block untouched. The LARP Windows scripts read this file on launch.
+pub fn sync_windows_integrations(
+    root: &Path,
+    selection: IntegrationSelection,
+) -> Result<(), InstallError> {
+    let path = root.join("user.env");
+    let existing = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let mut lines = Vec::new();
+    let mut managed = false;
+    for line in existing.lines() {
+        let marker = line.trim();
+        if marker == "# BEGIN LARP LAUNCHER INTEGRATIONS" {
+            managed = true;
+            continue;
+        }
+        if marker == "# END LARP LAUNCHER INTEGRATIONS" {
+            managed = false;
+            continue;
+        }
+        if !managed {
+            lines.push(line.to_string());
+        }
+    }
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    let mut managed_lines = vec!["# BEGIN LARP LAUNCHER INTEGRATIONS".to_string()];
+    if selection.streamline {
+        managed_lines.push("LARP_FG_BACKEND=streamline".into());
+    }
+    if selection.mfg_unlocker {
+        managed_lines.push("LARP_MFG_UNLOCKER=1".into());
+    }
+    managed_lines.push("# END LARP LAUNCHER INTEGRATIONS".into());
+    if selection.any() {
+        lines.extend(managed_lines);
+    }
+    let mut output = lines.join("\n");
+    if !output.is_empty() {
+        output.push('\n');
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, output)?;
     Ok(())
 }
 
@@ -1077,13 +2272,23 @@ fn prune_stale(root: &Path, written: &BTreeSet<PathBuf>) -> io::Result<()> {
 
 /// Installs `rel`. With `base`, that installed version is copied first and the
 /// release's (small) update zip is applied over the copy; without it the full zip is unpacked.
+#[cfg(test)]
 pub fn install(
     rel: &Release,
     base: Option<&Installed>,
     progress: Progress,
     cancel: &AtomicBool,
 ) -> Result<(), InstallError> {
-    let vdir = versions_dir_for(rel.neo);
+    install_in(rel, base, &versions_dir_for(rel.neo), progress, cancel)
+}
+
+pub fn install_in(
+    rel: &Release,
+    base: Option<&Installed>,
+    vdir: &Path,
+    progress: Progress,
+    cancel: &AtomicBool,
+) -> Result<(), InstallError> {
     fs::create_dir_all(&vdir)?;
     let name = safe_dir_name(&rel.tag);
     let final_dir = vdir.join(&name);
@@ -1148,6 +2353,9 @@ pub fn install(
             root: root_name.into(),
             copied_from: base.map(|b| b.meta.tag.clone()).unwrap_or_default(),
             package: pkg.name.clone(),
+            installed_at: now_secs(),
+            last_used: 0,
+            size: dir_size(&root),
         };
         write_json(&staging.join("version.json"), &meta)?;
         fs::rename(&staging, &final_dir)?;
@@ -1609,11 +2817,44 @@ mod tests {
 
     #[test]
     fn parse_helpers() {
+        assert_eq!(
+            release_sources(DEFAULT_REPO, false),
+            vec![DEFAULT_REPO.to_string(), BACKUP_REPO.to_string()]
+        );
+        assert_eq!(
+            release_sources(DEFAULT_NEO_REPO, true),
+            vec![DEFAULT_NEO_REPO.to_string(), BACKUP_NEO_REPO.to_string()]
+        );
+        assert_eq!(
+            release_sources("https://example.com/team/larp", false),
+            vec!["https://example.com/team/larp".to_string()]
+        );
         assert!(asset_is_windows("larp-v1.3.1-windows-nvidia-full.zip"));
         assert!(!asset_is_windows("larp-v1.3.1-linux-full.zip"));
         assert!(!asset_is_windows("larp-v1.3.1-linux-windows-full.zip"));
         assert!(asset_is_linux("larp-v1.3.1-linux-full.zip"));
         assert!(!asset_is_linux("larp-v1.3.1-windows-full.zip"));
+        assert_eq!(version_tuple("v2.3.0"), Some((2, 3, 0)));
+        assert_eq!(version_tuple("2.4.1-beta.1"), Some((2, 4, 1)));
+        assert!(launcher_asset_matches(
+            "larp-launcher-v2.4.0-linux-x86_64.zip"
+        ));
+        assert_eq!(versions_storage_root(""), versions_dir());
+        assert_eq!(
+            versions_dir_for_setting("/mnt/games/LARP", false),
+            PathBuf::from("/mnt/games/LARP/regular")
+        );
+        assert_eq!(
+            versions_dir_for_setting("/mnt/games/LARP", true),
+            PathBuf::from("/mnt/games/LARP/neo")
+        );
+        let windows_cmd = windows_script_command(
+            Path::new(r"C:\Program Files\Larp City\series-x.cmd"),
+            &[r"C:\Games\Game\game_scarlett_master.exe".into()],
+        );
+        assert_eq!(windows_cmd[1..5], ["/D", "/S", "/C", "call"]);
+        assert_eq!(windows_cmd[5], r"C:\Program Files\Larp City\series-x.cmd");
+        assert_eq!(windows_cmd[6], r"C:\Games\Game\game_scarlett_master.exe");
         assert_eq!(fmt_date("2026-12-07T17:31:00Z"), "07 Dec 2026");
         assert_eq!(fmt_size(133_537_186), "127 MB");
         assert!(
@@ -1633,6 +2874,43 @@ mod tests {
             clean_notes("> [!WARNING]\n> - hi **x**"),
             "Warning:\n• hi x"
         );
+    }
+
+    #[test]
+    fn integration_env_keeps_user_lines_and_replaces_managed_block() {
+        let root = std::env::temp_dir().join(format!(
+            "larp-integration-env-test-{}-{}",
+            now_secs(),
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("user.env"),
+            "CUSTOM_SETTING=keep\n# BEGIN LARP LAUNCHER INTEGRATIONS\nOLD=1\n# END LARP LAUNCHER INTEGRATIONS\n",
+        )
+        .unwrap();
+
+        sync_windows_integrations(
+            &root,
+            IntegrationSelection {
+                streamline: true,
+                optiscaler: false,
+                mfg_unlocker: true,
+            },
+        )
+        .unwrap();
+        let enabled = fs::read_to_string(root.join("user.env")).unwrap();
+        assert!(enabled.contains("CUSTOM_SETTING=keep"));
+        assert!(enabled.contains("LARP_FG_BACKEND=streamline"));
+        assert!(enabled.contains("LARP_MFG_UNLOCKER=1"));
+        assert!(!enabled.contains("OLD=1"));
+
+        sync_windows_integrations(&root, IntegrationSelection::default()).unwrap();
+        let disabled = fs::read_to_string(root.join("user.env")).unwrap();
+        assert!(disabled.contains("CUSTOM_SETTING=keep"));
+        assert!(!disabled.contains("LARP_FG_BACKEND"));
+        assert!(!disabled.contains("LARP_MFG_UNLOCKER"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

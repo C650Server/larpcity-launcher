@@ -1,5 +1,105 @@
 # Changelog
 
+## 3.1.0 - 2026-12-11
+
+### Changed
+
+- Added a dedicated **Saves** tab with installed-version-style cards for each version.
+- Save snapshots now show their date and size and can be restored or deleted from their version card.
+- Save imports and restores continue to create an automatic backup before changing game saves.
+- Removed the separate Guides tab; the one-click integration installer remains in Game settings.
+
+## 3.0.0 - 2026-12-11
+
+### Added
+
+- Modern UI is now the default launcher appearance, with clearer page hierarchy, cards, status
+  indicators, and onboarding guidance.
+- Settings now includes an Interface style selector for Modern or the compact Classic layout.
+- Existing configuration files remain compatible; missing UI style settings default to Modern.
+
+## 2.5.1 - 2026-12-11
+
+### Added
+
+- Linux Settings button to copy the current launcher to `~/.local/bin/larp-launcher`.
+- Yellow Play-page notice with one-click updating when a newer launcher release is available.
+
+### Changed
+
+- Regular and Neo release checks now use the original GitHub repositories as the primary source.
+- The matching `git.larpcity.xyz` repository is tried automatically if the primary source is unavailable.
+- GitHub repository URLs, including `/releases` links, are now handled correctly.
+
+## 2.5.0 - 2026-12-10
+
+### Added
+
+- Settings now allows choosing a custom parent folder for installed LARP versions, including separate
+  `regular` and `neo` subfolders while keeping existing default-folder installations discoverable.
+
+## 2.4.0 - 2026-12-10
+
+### Added
+
+- Optional Windows Game settings installer for Streamline, OptiScaler, and MFG Unlocker.
+- Official-release downloads with GitHub SHA-256 verification when a release supplies a digest.
+- Backups under `.larp-launcher-backup` before integration DLLs are replaced.
+- Managed `user.env` toggles for `LARP_FG_BACKEND=streamline` and `LARP_MFG_UNLOCKER=1`.
+
+### Fixed
+
+- Fixed Windows batch launch commands receiving an extra pair of quotes, which caused `series-s.cmd` and `series-x.cmd` to fail immediately with exit code 1.
+- Windows launcher data now uses `%LOCALAPPDATA%` instead of the Linux-style `.local/share` path, with automatic migration of existing launcher data when possible.
+- Fixed Windows batch invocation so `cmd.exe` receives the script path without literal backslash-quote characters.
+
+## 2.3.4 - 2026-12-10
+
+### Fixed
+
+- Fixed Windows Play launching for LARP packages that read the game folder from `game-dir.txt`.
+- Windows batch scripts are no longer given the game path as an unsupported PowerShell argument.
+
+## 2.3.3 - 2026-12-10
+
+### Fixed
+
+- Fixed Windows Play launching for installations whose paths contain spaces by quoting the batch script and game path as one `cmd.exe` command.
+- Added a clear error when the selected Windows or Neo launcher script is missing instead of silently exiting.
+
+## 2.3.2 - 2026-12-10
+
+### Changed
+
+- Regular releases now use `https://git.larpcity.xyz/larpcity/larp`.
+- Neo releases now use `https://git.larpcity.xyz/larpcity/larpcity-neo`.
+- Neo repository detection supports the new release server path.
+
+### Added
+
+- Ultrawide output resolution choices: 2560×1080, 3440×1440, 3840×1600, and 5120×1440.
+
+## 2.3.1 - 2026-12-10
+
+### Added
+
+- In-launcher update checks and one-click platform-specific launcher updates with checksum verification.
+- The updater replaces the running launcher only after it exits, then restarts it automatically on Linux or Windows.
+
+## 2.3.0 - 2026-12-10
+
+### Added
+
+- Dedicated Game settings tab with load, edit, save, reload, and open-file actions.
+- Dropdowns for resolution, frame rate, upscaling, frame generation, HDR, Reflex, texture detail,
+  and stream/card memory budgets.
+- Platform-aware game settings paths: Windows `<Larp build>/options.ini` and Linux
+  `~/.config/larp/linux.env`.
+- F10 settings guidance for display, upscaling, frame generation, HDR, memory, input, and
+  graphics options.
+- Delete buttons for saved `PROTONPATH` and `LARP_GAME_EXE` general settings.
+- Scrollable Settings and Game settings pages for smaller windows and long configuration files.
+
 ## 2.2.2 - 2026-12-10
 
 ### Fixed
