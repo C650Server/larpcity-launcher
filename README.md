@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **2.5.1**
+Current release: **3.0.0**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -23,6 +23,8 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - Configurable version storage: choose a folder such as `D:\\LARP` or `/mnt/games/LARP`; regular
   and Neo builds are kept in separate subfolders.
 - Blue UI theme with persistent settings, JSON import/export, and configurable log level.
+- Modern UI is the default; **Settings → Interface style** can switch to the compact Classic layout
+  used by older launcher versions.
 - Optional Windows-only LarpCity Neo mode for the experimental C++ builds, with a separate
   `LarpNeo` version store and launch commands.
 - In-launcher update checks and one-click updates for the launcher itself.

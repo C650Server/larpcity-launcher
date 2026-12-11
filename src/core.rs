@@ -306,6 +306,8 @@ pub struct Config {
     pub neo_repo: String,
     pub log_level: String,
     pub log_to_file: bool,
+    /// True uses the current modern UI; false keeps the compact classic UI.
+    pub modern_ui: bool,
 }
 
 impl Default for Config {
@@ -328,6 +330,7 @@ impl Default for Config {
             neo_repo: DEFAULT_NEO_REPO.into(),
             log_level: "info".into(),
             log_to_file: true,
+            modern_ui: true,
         }
     }
 }

@@ -193,7 +193,7 @@ fn take_utf8(pending: &mut Vec<u8>, last: bool) -> String {
     }
 }
 
-fn setup_style(ctx: &egui::Context, neo: bool) {
+fn setup_style(ctx: &egui::Context, neo: bool, modern: bool) {
     let mut style = (*ctx.style()).clone();
     style.text_styles = [
         (
@@ -215,9 +215,17 @@ fn setup_style(ctx: &egui::Context, neo: bool) {
         ),
     ]
     .into();
-    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-    style.spacing.button_padding = Vec2::new(14.0, 7.0);
-    style.spacing.interact_size.y = 30.0;
+    style.spacing.item_spacing = if modern {
+        Vec2::new(10.0, 9.0)
+    } else {
+        Vec2::new(8.0, 8.0)
+    };
+    style.spacing.button_padding = if modern {
+        Vec2::new(15.0, 8.0)
+    } else {
+        Vec2::new(14.0, 7.0)
+    };
+    style.spacing.interact_size.y = if modern { 32.0 } else { 30.0 };
     let v = &mut style.visuals;
     v.panel_fill = BG;
     v.window_fill = PANEL;
@@ -239,7 +247,7 @@ fn setup_style(ctx: &egui::Context, neo: bool) {
     v.selection.stroke = Stroke::new(1.0_f32, status);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    let r = CornerRadius::same(4);
+    let r = CornerRadius::same(if modern { 5 } else { 3 });
     for (w, fill, text) in [
         (&mut v.widgets.inactive, PANEL2, TEXT),
         (&mut v.widgets.hovered, BORDER, Color32::WHITE),
@@ -251,7 +259,7 @@ fn setup_style(ctx: &egui::Context, neo: bool) {
         w.corner_radius = r;
         w.fg_stroke = Stroke::new(1.0_f32, text);
     }
-    v.widgets.inactive.bg_stroke = Stroke::NONE;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
     ctx.set_style(style);
 }
@@ -294,11 +302,22 @@ fn setting_entry(line: &str) -> Option<(&str, &str)> {
     (!key.is_empty()).then_some((key, value))
 }
 
-fn guide_card(ui: &mut egui::Ui, title: &str, subtitle: &str, content: impl FnOnce(&mut egui::Ui)) {
+fn guide_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    modern: bool,
+    content: impl FnOnce(&mut egui::Ui),
+) {
     egui::Frame::NONE
         .fill(PANEL)
-        .inner_margin(16)
-        .corner_radius(4)
+        .stroke(if modern {
+            Stroke::new(1.0_f32, BORDER)
+        } else {
+            Stroke::NONE
+        })
+        .inner_margin(if modern { 16 } else { 12 })
+        .corner_radius(if modern { 8 } else { 4 })
         .show(ui, |ui| {
             ui.label(RichText::new(title).size(16.0).strong());
             ui.label(muted(subtitle));
@@ -308,11 +327,51 @@ fn guide_card(ui: &mut egui::Ui, title: &str, subtitle: &str, content: impl FnOn
     ui.add_space(10.0);
 }
 
-fn page_frame(bottom: i8) -> egui::Frame {
+fn card_frame(modern: bool) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(PANEL)
+        .stroke(if modern {
+            Stroke::new(1.0_f32, BORDER)
+        } else {
+            Stroke::NONE
+        })
+        .inner_margin(if modern { 16 } else { 12 })
+        .corner_radius(if modern { 8 } else { 4 })
+}
+
+fn page_heading(ui: &mut egui::Ui, title: &str, subtitle: &str, accent: Color32, modern: bool) {
+    if modern {
+        ui.horizontal(|ui| {
+            let (bar, _) = ui.allocate_exact_size(Vec2::new(4.0, 40.0), Sense::hover());
+            ui.painter().rect_filled(bar, CornerRadius::same(2), accent);
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).size(27.0).strong());
+                ui.label(muted(subtitle));
+            });
+        });
+    } else {
+        ui.label(RichText::new(title).size(26.0).strong());
+        ui.label(muted(subtitle));
+    }
+    ui.add_space(14.0);
+}
+
+fn badge(ui: &mut egui::Ui, text: impl Into<String>, color: Color32) {
+    ui.label(
+        RichText::new(text.into())
+            .color(color)
+            .strong()
+            .background_color(color.gamma_multiply(0.16))
+            .text_style(TextStyle::Small),
+    );
+}
+
+fn page_frame(bottom: i8, modern: bool) -> egui::Frame {
     egui::Frame::NONE.fill(BG).inner_margin(Margin {
-        left: 36,
-        right: 36,
-        top: 28,
+        left: if modern { 32 } else { 36 },
+        right: if modern { 32 } else { 36 },
+        top: if modern { 24 } else { 28 },
         bottom,
     })
 }
@@ -321,7 +380,7 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (tx, rx) = mpsc::channel();
         let cfg = load_config();
-        setup_style(&cc.egui_ctx, cfg.neo_enabled);
+        setup_style(&cc.egui_ctx, cfg.neo_enabled, cfg.modern_ui);
         cleanup_partials_for_path(&cfg.versions_path);
         let mut app = App {
             ctx: cc.egui_ctx.clone(),
@@ -666,7 +725,7 @@ impl App {
             return;
         }
         self.cfg.neo_enabled = neo;
-        setup_style(&self.ctx, neo);
+        setup_style(&self.ctx, neo, self.cfg.modern_ui);
         self.releases.clear();
         self.install_pick.clear();
         self.base_pick = None;
@@ -1796,25 +1855,36 @@ impl App {
 
     fn sidebar(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         egui::SidePanel::left("side")
-            .exact_width(200.0)
+            .exact_width(220.0)
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(SIDE))
+            .frame(egui::Frame::NONE.fill(SIDE).stroke(Stroke::new(1.0_f32, BORDER)))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.add_space(24.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(22.0);
-                    ui.label(RichText::new(if self.is_neo() { "LARP NEO" } else { "LARP" }).size(24.0).strong());
-                    if self.is_neo() {
-                        ui.small_button("?").on_hover_text("LarpCity Neo is the experimental Windows C++ edition. It installs separately in LarpNeo and does not replace regular LarpCity.");
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.add_space(22.0);
-                    ui.label(muted("Launcher"));
-                });
-                ui.add_space(22.0);
+                ui.add_space(16.0);
+                egui::Frame::NONE
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if self.is_neo() { "LARP NEO" } else { "LARP" })
+                                .size(24.0)
+                                .strong(),
+                        );
+                        if self.is_neo() {
+                            ui.small_button("?").on_hover_text("LarpCity Neo is the experimental Windows C++ edition. It installs separately in LarpNeo and does not replace regular LarpCity.");
+                        }
+                    });
+                    ui.label(muted("LarpCity desktop launcher"));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        badge(ui, if self.is_neo() { "NEO" } else { "NORMAL" }, self.accent());
+                        ui.label(muted(format!("v{APP_VERSION}")));
+                    });
+                    });
+                ui.add_space(18.0);
+                ui.label(muted("NAVIGATION").strong());
+                ui.add_space(6.0);
                 for (page, label) in [
                     (Page::Play, "Play"),
                     (Page::Versions, "Versions"),
@@ -1825,11 +1895,11 @@ impl App {
                 ] {
                     let active = self.page == page;
                     let (rect, resp) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::click());
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
                     if active || resp.hovered() {
                         ui.painter().rect_filled(
                             rect,
-                            0.0,
+                            CornerRadius::same(6),
                             if active {
                                 PANEL
                             } else {
@@ -1839,13 +1909,16 @@ impl App {
                     }
                     if active {
                         ui.painter().rect_filled(
-                            egui::Rect::from_min_size(rect.min, Vec2::new(4.0, rect.height())),
-                            0.0,
+                            egui::Rect::from_min_size(
+                                rect.min + Vec2::new(2.0, 5.0),
+                                Vec2::new(4.0, rect.height() - 10.0),
+                            ),
+                            CornerRadius::same(2),
                             self.accent(),
                         );
                     }
                     ui.painter().text(
-                        egui::pos2(rect.min.x + 22.0, rect.center().y),
+                        egui::pos2(rect.min.x + 20.0, rect.center().y),
                         Align2::LEFT_CENTER,
                         label,
                         FontId::proportional(16.0),
@@ -1859,29 +1932,31 @@ impl App {
                     }
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_space(22.0);
-                        ui.label(muted("Mode"));
+                    egui::Frame::NONE
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                        ui.label(muted("BUILD CHANNEL").strong());
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
                         let before = self.cfg.neo_enabled;
                         ui.add_enabled_ui(cfg!(windows), |ui| {
-                            ui.selectable_value(&mut self.cfg.neo_enabled, false, "Normal");
-                            ui.selectable_value(&mut self.cfg.neo_enabled, true, "Neo");
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut self.cfg.neo_enabled, false, "Normal");
+                                ui.selectable_value(&mut self.cfg.neo_enabled, true, "Neo");
+                            });
                         });
                         if before != self.cfg.neo_enabled {
                             acts.push(Act::SetNeo(self.cfg.neo_enabled));
                         }
-                    });
-                    ui.add_space(18.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(22.0);
-                        ui.label(muted(format!("Launcher {APP_VERSION}")));
+                        ui.add_space(4.0);
+                        ui.label(muted(format!("{} · GPU: {}", platform_label(), self.gpu.vendor)));
                     });
                     if !self.umu_found {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.add_space(22.0);
                             ui.vertical(|ui| {
-                                ui.set_max_width(150.0);
+                                ui.set_max_width(180.0);
                                 ui.label(
                                     RichText::new(
                                         "umu-run is missing. Install umu-launcher to play.",
@@ -1903,7 +1978,11 @@ impl App {
         egui::TopBottomPanel::bottom("playbar")
             .exact_height(104.0)
             .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(PANEL))
+            .frame(
+                egui::Frame::NONE
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER)),
+            )
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let left = egui::Rect::from_min_size(
@@ -2042,8 +2121,19 @@ impl App {
             });
 
         egui::CentralPanel::default()
-            .frame(page_frame(18))
+            .frame(page_frame(18, self.cfg.modern_ui))
             .show(ctx, |ui| {
+                page_heading(
+                    ui,
+                    "Play",
+                    if running_play {
+                        "LARP is running — the launcher will stay available in the background."
+                    } else {
+                        "Choose an installed build, then launch LARP with one click."
+                    },
+                    self.accent(),
+                    self.cfg.modern_ui,
+                );
                 let update_notice = self
                     .launcher_update
                     .as_ref()
@@ -2058,7 +2148,7 @@ impl App {
                         .fill(Color32::from_rgb(0x4a, 0x3d, 0x20))
                         .stroke(Stroke::new(1.0_f32, WARN))
                         .inner_margin(12)
-                        .corner_radius(4)
+                        .corner_radius(8)
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
@@ -2132,8 +2222,29 @@ impl App {
                         String::new(),
                     ),
                 };
-                ui.label(RichText::new(title).size(26.0).strong());
-                ui.label(muted(sub));
+                card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(title.clone()).size(20.0).strong());
+                            ui.label(muted(sub.clone()));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            if let Some(meta) = &sel {
+                                badge(
+                                    ui,
+                                    if meta.prerelease {
+                                        "TEST BUILD"
+                                    } else {
+                                        "STABLE"
+                                    },
+                                    if meta.prerelease { WARN } else { OK },
+                                );
+                            } else {
+                                badge(ui, "NOT INSTALLED", WARN);
+                            }
+                        });
+                    });
+                });
 
                 if let Some(s) = self.releases.iter().find(|r| !r.prerelease) {
                     let newest = self
@@ -2159,17 +2270,56 @@ impl App {
                     }
                 }
                 ui.add_space(6.0);
+                if sel.is_none() {
+                    card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Welcome to LARP Launcher")
+                                .size(17.0)
+                                .strong(),
+                        );
+                        ui.label(muted("Follow these three steps to get started:"));
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for (number, text) in [
+                                ("1", "Open Versions"),
+                                ("2", "Install a build"),
+                                ("3", "Return here and press Play"),
+                            ] {
+                                ui.horizontal(|ui| {
+                                    badge(ui, number, self.accent());
+                                    ui.label(text);
+                                });
+                            }
+                        });
+                        ui.add_space(8.0);
+                        if color_button(
+                            ui,
+                            RichText::new("Browse available versions").strong(),
+                            self.accent(),
+                            true,
+                            Vec2::new(220.0, 34.0),
+                        )
+                        .clicked()
+                        {
+                            acts.push(Act::Goto(Page::Versions));
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
                 let h = (ui.available_height() - 28.0).max(60.0);
                 egui::Frame::NONE
                     .fill(PANEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
                     .inner_margin(14)
-                    .corner_radius(4)
+                    .corner_radius(8)
                     .show(ui, |ui| {
                         ui.set_min_size(Vec2::new(ui.available_width(), h));
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .max_height(h)
                             .show(ui, |ui| {
+                                ui.label(muted("Release notes"));
+                                ui.add_space(4.0);
                                 ui.label(notes);
                             });
                     });
@@ -2207,9 +2357,21 @@ impl App {
             }
         }
 
-        egui::CentralPanel::default().frame(page_frame(18)).show(ctx, |ui| {
+        egui::CentralPanel::default()
+            .frame(page_frame(18, self.cfg.modern_ui))
+            .show(ctx, |ui| {
+            page_heading(
+                ui,
+                "Versions",
+                if self.is_neo() {
+                    "Experimental Neo builds, kept separate from regular LARP versions."
+                } else {
+                    "Install, update, and choose the LARP build used by Play."
+                },
+                self.accent(),
+                self.cfg.modern_ui,
+            );
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Versions").size(26.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_enabled(!self.fetching, egui::Button::new("Refresh")).clicked() {
                         acts.push(Act::Refresh);
@@ -2218,12 +2380,20 @@ impl App {
                 });
             });
             let (status, warn) = self.rel_status.clone();
-            ui.label(RichText::new(status).color(if warn { WARN } else { MUTED }).size(12.5));
+            ui.horizontal_wrapped(|ui| {
+                badge(ui, platform_label(), self.accent());
+                if cfg!(windows) {
+                    badge(ui, self.gpu.vendor.clone(), MUTED);
+                }
+                ui.label(RichText::new(status).color(if warn { WARN } else { MUTED }).size(12.5));
+            });
             ui.add_space(6.0);
 
-            egui::Frame::NONE.fill(PANEL).inner_margin(16).corner_radius(4).show(ui, |ui| {
+            card_frame(self.cfg.modern_ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Install a version").size(16.0).strong());
+                ui.label(RichText::new("Install or update a version").size(17.0).strong());
+                ui.label(muted("Fresh downloads are safest. You can also copy an installed version and apply a smaller update package when available."));
+                ui.add_space(4.0);
                 let target = self.release(&self.install_pick).cloned();
                 let installed_already = target.as_ref().map(|r| self.is_installed(&r.tag)).unwrap_or(false);
 
@@ -2312,9 +2482,15 @@ impl App {
             });
 
             ui.add_space(14.0);
-            ui.label(RichText::new("Installed").size(16.0).strong());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Installed versions").size(18.0).strong());
+                ui.label(muted(format!("{} available locally", self.installed.len())));
+            });
             if self.installed.is_empty() {
-                ui.label(muted("Nothing installed yet."));
+                card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                    ui.label(RichText::new("Nothing installed yet").strong());
+                    ui.label(muted("Choose a release above and press Install. Your saves and launcher settings stay separate from the version files."));
+                });
             }
             let rows: Vec<(String, String, String, String)> = self
                 .installed
@@ -2333,7 +2509,12 @@ impl App {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                 for (tag, name, date, from) in rows {
-                    egui::Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(14, 10)).corner_radius(4).show(ui, |ui| {
+                    egui::Frame::NONE
+                        .fill(PANEL)
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .corner_radius(8)
+                        .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
@@ -2376,17 +2557,40 @@ impl App {
 
     fn page_settings(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let neo_before = self.cfg.neo_enabled;
+        let modern_before = self.cfg.modern_ui;
         let versions_path_before = self.cfg.versions_path.clone();
-        egui::CentralPanel::default().frame(page_frame(18)).show(ctx, |ui| {
-            ui.label(RichText::new("Settings").size(26.0).strong());
-            ui.add_space(8.0);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::CentralPanel::default()
+            .frame(page_frame(18, self.cfg.modern_ui))
+            .show(ctx, |ui| {
+            page_heading(
+                ui,
+                "Settings",
+                "Configure where builds live, how updates work, and how the launcher starts LARP.",
+                self.accent(),
+                self.cfg.modern_ui,
+            );
+            card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 egui::Grid::new("settings_grid").num_columns(2).spacing([20.0, 14.0]).show(ui, |ui| {
                     ui.label("Platform");
                     ui.vertical(|ui| {
                         ui.label(RichText::new(format!("{} build", platform_label())).color(OK));
                         ui.label(muted(format!("GPU: {}", self.gpu.name)));
                         ui.label(muted("Only releases matching this platform and GPU are shown."));
+                    });
+                    ui.end_row();
+
+                    ui.label("Interface style");
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.cfg.modern_ui, true, "Modern");
+                            ui.selectable_value(&mut self.cfg.modern_ui, false, "Classic");
+                        });
+                        ui.label(muted(if self.cfg.modern_ui {
+                            "Modern is the recommended layout with clearer cards, spacing, and status indicators."
+                        } else {
+                            "Classic uses the compact layout from older launcher versions."
+                        }));
                     });
                     ui.end_row();
 
@@ -2753,10 +2957,13 @@ impl App {
                         ui.end_row();
                     }
                 });
+                });
             });
         });
+        if neo_before != self.cfg.neo_enabled || modern_before != self.cfg.modern_ui {
+            setup_style(&self.ctx, self.cfg.neo_enabled, self.cfg.modern_ui);
+        }
         if neo_before != self.cfg.neo_enabled {
-            setup_style(&self.ctx, self.cfg.neo_enabled);
             self.releases.clear();
             self.install_pick.clear();
             self.base_pick = None;
@@ -2806,14 +3013,20 @@ impl App {
                 || root.join("mfg").join("winmm.dll").is_file()
         });
 
-        egui::CentralPanel::default().frame(page_frame(18)).show(ctx, |ui| {
-            ui.label(RichText::new("Game settings").size(26.0).strong());
-            ui.label(muted(if is_linux {
-                "Edit the Linux environment file used by LARP before launch."
-            } else {
-                "Edit options.ini for the selected Windows LARP build."
-            }));
-            ui.add_space(8.0);
+        egui::CentralPanel::default()
+            .frame(page_frame(18, self.cfg.modern_ui))
+            .show(ctx, |ui| {
+            page_heading(
+                ui,
+                "Game settings",
+                if is_linux {
+                    "Tune the Linux environment file used by LARP before launch."
+                } else {
+                    "Tune options.ini and optional Windows integrations for the selected build."
+                },
+                self.accent(),
+                self.cfg.modern_ui,
+            );
 
             egui::ScrollArea::vertical()
                 .id_salt("game_settings_page_scroll")
@@ -2822,8 +3035,9 @@ impl App {
                 .show(ui, |ui| {
                     egui::Frame::NONE
                 .fill(PANEL)
+                .stroke(Stroke::new(1.0_f32, BORDER))
                 .inner_margin(14)
-                .corner_radius(4)
+                .corner_radius(8)
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("File:").strong());
@@ -2865,8 +3079,9 @@ impl App {
                     ui.add_space(10.0);
                     egui::Frame::NONE
                 .fill(PANEL)
+                .stroke(Stroke::new(1.0_f32, BORDER))
                 .inner_margin(14)
-                .corner_radius(4)
+                .corner_radius(8)
                 .show(ui, |ui| {
                     ui.label(RichText::new("Common F10 settings").size(17.0).strong());
                     ui.label(muted("Use the controls below for the most common display, upscaling, HDR, frame-generation, and memory options. Changes are also reflected in the file editor."));
@@ -3094,8 +3309,9 @@ impl App {
                         ui.add_space(10.0);
                         egui::Frame::NONE
                             .fill(PANEL)
+                            .stroke(Stroke::new(1.0_f32, BORDER))
                             .inner_margin(14)
-                            .corner_radius(4)
+                            .corner_radius(8)
                             .show(ui, |ui| {
                                 ui.label(RichText::new("Optional Windows integrations").size(17.0).strong());
                                 ui.label(muted("Downloads the latest packages from the official GitHub releases, verifies the supplied SHA-256 digest, and backs up replaced files."));
@@ -3177,17 +3393,23 @@ impl App {
     }
 
     fn page_guides(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
-        egui::CentralPanel::default().frame(page_frame(18)).show(ctx, |ui| {
-            ui.label(RichText::new("Guides").size(26.0).strong());
-            ui.label(muted("Common Windows frame-generation setups for Streamline, MFG Unlocker and OptiScaler."));
-            ui.add_space(8.0);
+        egui::CentralPanel::default()
+            .frame(page_frame(18, self.cfg.modern_ui))
+            .show(ctx, |ui| {
+            page_heading(
+                ui,
+                "Guides",
+                "Step-by-step help for Streamline, MFG Unlocker, and OptiScaler setups.",
+                self.accent(),
+                self.cfg.modern_ui,
+            );
             if !cfg!(windows) {
                 ui.label(RichText::new("These guides apply to the Windows LARP build.").color(WARN));
             }
             ui.label(muted("The launcher does not download or bundle third-party DLLs. Use official project releases and keep your own copies."));
             ui.add_space(8.0);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                guide_card(ui, "Streamline — smoother DLSS frame generation", "NVIDIA RTX cards", |ui| {
+                guide_card(ui, "Streamline — smoother DLSS frame generation", "NVIDIA RTX cards", self.cfg.modern_ui, |ui| {
                     ui.label("1. Download Streamline and open its bin\\x64 folder.");
                     ui.label("2. Create Larp\\bin\\streamline and copy the runtime DLLs there:");
                     ui.label(muted("sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll, nvngx_dlssg.dll"));
@@ -3197,7 +3419,7 @@ impl App {
                         acts.push(Act::OpenUrl("https://github.com/NVIDIA-RTX/Streamline/releases".into()));
                     }
                 });
-                guide_card(ui, "MFG Unlocker — multi-frame generation", "RTX 20/30: usually with OptiScaler; RTX 40/50: check native support first", |ui| {
+                guide_card(ui, "MFG Unlocker — multi-frame generation", "RTX 20/30: usually with OptiScaler; RTX 40/50: check native support first", self.cfg.modern_ui, |ui| {
                     ui.label("Use your own MFG Unlocker files. Put winmm.dll or MFGUnlocker.dll in Larp\\mfg, or follow the tool's documented install location.");
                     ui.label("For an explicit opt-in, add:");
                     ui.code("$env:LARP_MFG_UNLOCKER = '1'");
@@ -3207,14 +3429,14 @@ impl App {
                         acts.push(Act::OpenUrl("https://github.com/larpcity/larp/blob/main/docs/environment-variables.md".into()));
                     }
                 });
-                guide_card(ui, "OptiScaler / OptiFiner — upscaler and frame-generation bridge", "Supported NVIDIA RTX setups", |ui| {
+                guide_card(ui, "OptiScaler / OptiFiner — upscaler and frame-generation bridge", "Supported NVIDIA RTX setups", self.cfg.modern_ui, |ui| {
                     ui.label("Install the tool beside the LARP/game executable using its own documentation. Do not mix DLLs from different releases.");
                     ui.label("For RTX 20/30 multi-frame generation, the usual combination is OptiScaler + Streamline + MFG Unlocker.");
                     ui.label("Keep personal settings in Larp\\user.ps1 or user.env so launcher updates do not overwrite them.");
                     ui.code("$env:LARP_FG_BACKEND = 'streamline'\n$env:LARP_MFG_UNLOCKER = '1'");
                     ui.label(RichText::new("If DLSS disappears or the game crashes, remove the newest DLL and test one component at a time.").color(WARN));
                 });
-                guide_card(ui, "Quick diagnosis", "Use Logs after each change", |ui| {
+                guide_card(ui, "Quick diagnosis", "Use Logs after each change", self.cfg.modern_ui, |ui| {
                     ui.label("1. Change one tool or environment variable at a time.");
                     ui.label("2. Restart LARP after changing DLLs or user.ps1.");
                     ui.label("3. Check Logs for Streamline, DLSS-G, NGX, MFG, and missing-DLL messages.");
@@ -3226,10 +3448,16 @@ impl App {
 
     fn page_logs(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         egui::CentralPanel::default()
-            .frame(page_frame(24))
+            .frame(page_frame(24, self.cfg.modern_ui))
             .show(ctx, |ui| {
+                page_heading(
+                    ui,
+                    "Logs",
+                    "Review launcher and game output when something does not start as expected.",
+                    self.accent(),
+                    self.cfg.modern_ui,
+                );
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Logs").size(26.0).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if button(ui, "Open play.log").clicked() {
                             acts.push(Act::OpenPlayLog);
@@ -3245,8 +3473,9 @@ impl App {
                 let h = (ui.available_height() - 24.0).max(60.0);
                 egui::Frame::NONE
                     .fill(PANEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
                     .inner_margin(12)
-                    .corner_radius(4)
+                    .corner_radius(8)
                     .show(ui, |ui| {
                         ui.set_min_size(Vec2::new(ui.available_width(), h));
                         egui::ScrollArea::both()

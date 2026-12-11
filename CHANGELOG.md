@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.0.0 - 2026-12-11
+
+### Added
+
+- Modern UI is now the default launcher appearance, with clearer page hierarchy, cards, status
+  indicators, and onboarding guidance.
+- Settings now includes an Interface style selector for Modern or the compact Classic layout.
+- Existing configuration files remain compatible; missing UI style settings default to Modern.
+
 ## 2.5.1 - 2026-12-11
 
 ### Added
