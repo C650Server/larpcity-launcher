@@ -34,6 +34,7 @@ enum Page {
     Play,
     Versions,
     Saves,
+    Runtimes,
     Settings,
     GameSettings,
     Logs,
@@ -87,6 +88,7 @@ enum Act {
     Refresh,
     Install,
     InstallIntegrations,
+    InstallRuntime(RuntimeKind),
     CancelInstall,
     UseVersion(String),
     LaunchVersion(String),
@@ -111,12 +113,27 @@ enum Act {
     CreateSaveSnapshot,
     RestoreSave(PathBuf),
     DeleteSaveSnapshot(PathBuf),
+    SendSaveSnapshot {
+        archive: PathBuf,
+        destination_tag: String,
+    },
     SelectSaveVersion(String),
     OpenSaves,
     SetNeo(bool),
     CheckLauncherUpdate,
     ApplyLauncherUpdate,
     InstallLauncherToLocalBin,
+}
+
+#[derive(Clone, Copy)]
+enum RuntimeKind {
+    OptiScaler,
+    Streamline,
+    MfgUnlocker,
+    Fsr4,
+    XeSs,
+    DittoSr,
+    Dlss,
 }
 
 struct InstallJob {
@@ -165,6 +182,7 @@ struct App {
     game_settings_target: String,
     game_settings_saved_text: String,
     game_settings_status: String,
+    game_settings_warning: String,
     launcher_update: Option<LauncherUpdate>,
     launcher_update_status: String,
     launcher_install_status: String,
@@ -325,6 +343,20 @@ fn setting_entry(line: &str) -> Option<(&str, &str)> {
     (!key.is_empty()).then_some((key, value))
 }
 
+/// Render a value for the Linux environment file.  That file is sourced by
+/// bash, so a space after `=` turns `KEY= value` into an assignment followed
+/// by a command.  Values that contain whitespace are quoted instead.
+fn linux_env_value(value: &str) -> String {
+    if value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | ':'))
+    {
+        value.to_owned()
+    } else {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
 fn card_frame(modern: bool) -> egui::Frame {
     egui::Frame::NONE
         .fill(PANEL)
@@ -362,6 +394,124 @@ fn badge(ui: &mut egui::Ui, text: impl Into<String>, color: Color32) {
             .strong()
             .background_color(color.gamma_multiply(0.16))
             .text_style(TextStyle::Small),
+    );
+}
+
+fn runtime_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    badge_text: &str,
+    status_color: Color32,
+    summary: &str,
+    requirements: &str,
+    project_url: &str,
+    enabled: Option<&mut bool>,
+    enable_allowed: bool,
+    install_action: Option<Act>,
+    install_allowed: bool,
+    acts: &mut Vec<Act>,
+) {
+    let disabled_row = enabled.is_none();
+    egui::Frame::NONE
+        .fill(if disabled_row { SIDE } else { PANEL })
+        .stroke(Stroke::new(
+            1.0_f32,
+            if disabled_row {
+                BORDER.gamma_multiply(0.55)
+            } else {
+                BORDER
+            },
+        ))
+        .inner_margin(Margin::symmetric(12, 10))
+        .corner_radius(8)
+        .show(ui, |ui| {
+            // Keep system/unavailable rows aligned with selectable rows. A
+            // disabled checkbox is intentional: it preserves the same left
+            // gutter while making it clear that the entry cannot be enabled.
+            ui.set_min_height(70.0);
+            ui.horizontal(|ui| {
+                let selectable = !disabled_row;
+                if let Some(value) = enabled {
+                    ui.add_enabled(enable_allowed, egui::Checkbox::without_text(value));
+                } else {
+                    let mut placeholder = false;
+                    ui.add_enabled(false, egui::Checkbox::without_text(&mut placeholder));
+                }
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let title = RichText::new(title)
+                            .size(16.0)
+                            .strong()
+                            .color(if selectable {
+                                TEXT
+                            } else {
+                                MUTED.gamma_multiply(0.72)
+                            });
+                        ui.label(title);
+                        badge(
+                            ui,
+                            badge_text,
+                            if disabled_row {
+                                MUTED.gamma_multiply(0.72)
+                            } else {
+                                status_color
+                            },
+                        );
+                    });
+                    if selectable {
+                        ui.label(summary);
+                    } else {
+                        ui.label(RichText::new(summary).color(MUTED.gamma_multiply(0.72)));
+                    }
+                    ui.label(if disabled_row {
+                        RichText::new(requirements).color(MUTED.gamma_multiply(0.58))
+                    } else {
+                        muted(requirements)
+                    });
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(action) = install_action {
+                        if ui
+                            .add_enabled(install_allowed, egui::Button::new("Install"))
+                            .clicked()
+                        {
+                            acts.push(action);
+                        }
+                    }
+                    if !project_url.is_empty() && button(ui, "Source").clicked() {
+                        acts.push(Act::OpenUrl(project_url.to_owned()));
+                    }
+                });
+            });
+        });
+    ui.add_space(8.0);
+}
+
+// Kept for the legacy page implementation below while the modern runtime
+// list uses `runtime_row` with per-runtime controls.
+fn runtime_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    status: &str,
+    status_color: Color32,
+    summary: &str,
+    requirements: &str,
+    project_url: &str,
+    acts: &mut Vec<Act>,
+) {
+    runtime_row(
+        ui,
+        title,
+        status,
+        status_color,
+        summary,
+        requirements,
+        project_url,
+        None,
+        false,
+        None,
+        false,
+        acts,
     );
 }
 
@@ -413,6 +563,7 @@ impl App {
             game_settings_target: String::new(),
             game_settings_saved_text: String::new(),
             game_settings_status: String::new(),
+            game_settings_warning: String::new(),
             launcher_update: None,
             launcher_update_status: "Checking for launcher updates…".into(),
             launcher_install_status: String::new(),
@@ -533,7 +684,17 @@ impl App {
                 let comment = line[equals + usize::from(equals < line.len())..]
                     .find([';', '#'])
                     .map(|at| line[equals + 1 + at..].trim());
-                let mut replaced = format!("{}= {}", &line[..equals].trim_end(), value);
+                let key = line[..equals].trim_end();
+                let rendered_value = if cfg!(windows) {
+                    value.to_owned()
+                } else {
+                    linux_env_value(value)
+                };
+                let mut replaced = if cfg!(windows) {
+                    format!("{key} = {rendered_value}")
+                } else {
+                    format!("{key}={rendered_value}")
+                };
                 if let Some(comment) = comment {
                     replaced.push(' ');
                     replaced.push_str(comment);
@@ -545,7 +706,7 @@ impl App {
             let line = if cfg!(windows) {
                 format!("{wanted} = {value}")
             } else {
-                format!("{wanted}={value}")
+                format!("{wanted}={}", linux_env_value(value))
             };
             lines.push(line);
         }
@@ -554,6 +715,101 @@ impl App {
             text.push('\n');
         }
         self.game_settings_text = text;
+    }
+
+    /// Native DLSS is an NVIDIA runtime.  LARP's Linux AMD path uses its
+    /// FidelityFX/FSR runtime instead; leaving `dlss` in linux.env makes the
+    /// script select a backend for which AMD has no DLL.  Convert old launcher
+    /// selections before launch so an existing config does not silently do
+    /// nothing.
+    fn repair_amd_linux_game_settings(&mut self) -> bool {
+        if cfg!(windows) || self.gpu.vendor != "amd" {
+            return true;
+        }
+        self.ensure_game_settings_loaded();
+        let mut changed = false;
+        if self
+            .game_setting_value("upscaler", "LARP_UPSCALER")
+            .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "dlss" | "fsr4"))
+        {
+            self.set_game_setting_value("upscaler", "LARP_UPSCALER", "fsr");
+            changed = true;
+        }
+        if self
+            .game_setting_value("frame_generator", "LARP_FRAME_GENERATOR")
+            .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "dlss" | "fsr4"))
+        {
+            self.set_game_setting_value("frame_generator", "LARP_FRAME_GENERATOR", "fsr");
+            changed = true;
+        }
+        if !changed {
+            return true;
+        }
+        let Some(path) = self.game_settings_path() else {
+            return true;
+        };
+        match fs::write(&path, &self.game_settings_text) {
+            Ok(()) => {
+                self.game_settings_saved_text = self.game_settings_text.clone();
+                self.game_settings_status = format!(
+                    "Native DLSS is unavailable on AMD; changed the Linux settings to FSR and saved {}.",
+                    path.display()
+                );
+                self.log_line(&format!(
+                    "[launcher] AMD GPU: changed native DLSS selectors to FSR in {}.\n",
+                    path.display()
+                ));
+                true
+            }
+            Err(error) => {
+                self.alert(
+                    "Could not repair AMD upscaler settings",
+                    format!(
+                        "Native DLSS is unavailable on AMD, but the Linux settings file could not be updated:\n{}\n\n{error}",
+                        path.display()
+                    ),
+                );
+                false
+            }
+        }
+    }
+
+    fn frame_generation_limited(&self) -> bool {
+        let generator = self
+            .game_setting_value("frame_generator", "LARP_FRAME_GENERATOR")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        matches!(generator.as_str(), "fsr" | "fsr4" | "xess")
+    }
+
+    fn enforce_frame_generation_limit(&mut self) {
+        if !self.frame_generation_limited() {
+            self.game_settings_warning.clear();
+            return;
+        }
+        let current = self
+            .game_setting_value("frame_generation", "LARP_FRAME_GENERATION")
+            .unwrap_or_default()
+            .trim_end_matches('x')
+            .parse::<u32>()
+            .unwrap_or(0);
+        let backend = self
+            .game_setting_value("frame_generator", "LARP_FRAME_GENERATOR")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let label = if backend == "xess" {
+            "Intel XeFG"
+        } else {
+            "AMD FSR"
+        };
+        if current > 2 {
+            self.set_game_setting_value("frame_generation", "LARP_FRAME_GENERATION", "2x");
+            self.game_settings_warning = format!(
+                "{label} supports only 2× frame generation; the value was changed back to 2×."
+            );
+        } else {
+            self.game_settings_warning = format!("{label} supports only 2× frame generation.");
+        }
     }
 
     fn game_setting_combo(
@@ -574,7 +830,12 @@ impl App {
             .map(|(value, _)| (*value).to_owned())
             .unwrap_or_else(|| current.clone());
         ui.horizontal(|ui| {
-            ui.label(label);
+            // Reserve the same label column for every setting so all
+            // dropdowns begin at the same x-position in both grid columns.
+            ui.add_sized(
+                Vec2::new(170.0, ui.spacing().interact_size.y),
+                egui::Label::new(label),
+            );
             egui::ComboBox::from_id_salt(id)
                 .width(190.0)
                 .selected_text(
@@ -1002,7 +1263,7 @@ impl App {
                         self.log_line("[launcher] Optional integrations installed and enabled.\n");
                         self.alert(
                             "Integrations installed",
-                            "The selected Streamline, OptiScaler, and/or MFG Unlocker files are ready for the next Windows launch. Existing files were backed up under .larp-launcher-backup.",
+                            "The selected runtime files are ready for the next launch. Existing files were backed up under .larp-launcher-backup.",
                         );
                     }
                     Err(None) => {
@@ -1201,22 +1462,98 @@ impl App {
         if !self.cfg.third_party_integrations {
             return IntegrationSelection::default();
         }
+        let windows = cfg!(windows);
         IntegrationSelection {
-            streamline: self.cfg.streamline_enabled,
-            optiscaler: self.cfg.optiscaler_enabled,
-            mfg_unlocker: self.cfg.mfg_enabled,
+            streamline: windows && self.cfg.streamline_enabled,
+            optiscaler: windows && self.cfg.optiscaler_enabled,
+            mfg_unlocker: windows && self.cfg.mfg_enabled,
         }
     }
 
-    fn start_integration_install(&mut self) {
-        if !cfg!(windows) {
-            self.alert(
-                "Windows only",
-                "Streamline, OptiScaler, and MFG Unlocker integration is available in the Windows build.",
-            );
-            return;
+    fn install_runtime(&mut self, runtime: RuntimeKind) {
+        match runtime {
+            RuntimeKind::OptiScaler => {
+                if !cfg!(windows) {
+                    self.alert(
+                        "Linux unsupported",
+                        "OptiScaler is not supported by the current Linux/Proton LARP build. Use LARP's built-in FSR/FSR4 or MVFG runtimes instead.",
+                    );
+                    return;
+                }
+                self.cfg.third_party_integrations = true;
+                self.cfg.optiscaler_enabled = true;
+                self.start_integration_install();
+            }
+            RuntimeKind::Streamline => {
+                if !cfg!(windows) {
+                    self.alert(
+                        "Windows only",
+                        "NVIDIA Streamline is available only in the Windows launcher build.",
+                    );
+                    return;
+                }
+                self.cfg.third_party_integrations = true;
+                self.cfg.streamline_enabled = true;
+                self.start_integration_install();
+            }
+            RuntimeKind::MfgUnlocker => {
+                if !cfg!(windows) {
+                    self.alert(
+                        "Windows only",
+                        "MFG Unlocker is available only in the Windows launcher build.",
+                    );
+                    return;
+                }
+                self.cfg.third_party_integrations = true;
+                self.cfg.mfg_enabled = true;
+                self.start_integration_install();
+            }
+            RuntimeKind::Fsr4 => {
+                self.cfg.third_party_integrations = true;
+                self.cfg.fsr4_enabled = true;
+                if cfg!(windows) {
+                    self.alert(
+                        "FSR4 setup",
+                        "FSR4 is selected through the game and its installed driver/runtime. Use the game settings page to choose FSR4.",
+                    );
+                } else {
+                    self.run_setup(false);
+                }
+            }
+            RuntimeKind::XeSs => {
+                if !cfg!(windows) {
+                    self.alert(
+                        "Linux runtime limit",
+                        "XeSS/XeFG integration is not supported by the current Linux/Proton LARP build. Use the built-in FSR/FSR4 or MVFG runtimes instead.",
+                    );
+                    return;
+                }
+                self.cfg.third_party_integrations = true;
+                self.cfg.xess_enabled = true;
+                self.cfg.optiscaler_enabled = true;
+                self.start_integration_install();
+            }
+            RuntimeKind::DittoSr => {
+                self.cfg.third_party_integrations = true;
+                self.cfg.dittosr_enabled = true;
+                self.alert(
+                    "DittoSR enabled",
+                    "DittoSR is a game-provided integration. The launcher enabled its runtime setting, but does not download or redistribute the game DLL.",
+                );
+            }
+            RuntimeKind::Dlss => {
+                self.alert(
+                    "DLSS is not bundled",
+                    "DLSS is available only with an NVIDIA GPU. NVIDIA runtime DLLs must come from the game, driver, or an official/licensed distribution; the launcher does not redistribute them.",
+                );
+            }
         }
-        if self.is_neo() {
+        let _ = save_config(&self.cfg);
+    }
+
+    fn start_integration_install(&mut self) {
+        let windows = cfg!(windows);
+        if windows && self.is_neo() {
             self.alert(
                 "Regular LARP only",
                 "These integrations target the regular Windows LARP package. Neo uses its own native build and DLL layout.",
@@ -1233,21 +1570,51 @@ impl App {
         if self.job.is_some() {
             return;
         }
-        let Some(inst) = self.installed_by_tag(&self.cfg.selected_version).cloned() else {
-            self.alert(
-                "No version selected",
-                "Install and select a regular Windows LARP version first.",
-            );
-            return;
-        };
         let selection = self.integration_selection();
         if !selection.any() {
             self.alert(
                 "Select an integration",
-                "Enable Streamline, OptiScaler, or MFG Unlocker first.",
+                if windows {
+                    "Enable Streamline, OptiScaler, or MFG Unlocker first."
+                } else {
+                    "There are no installable third-party DLL runtimes for the current Linux LARP build."
+                },
             );
             return;
         }
+        if !windows && (selection.streamline || selection.mfg_unlocker) {
+            self.alert(
+                "Linux runtime limit",
+                "Streamline, MFG Unlocker, and OptiScaler are unavailable in the current Linux LARP build.",
+            );
+            return;
+        }
+        let root = if windows {
+            let Some(inst) = self.installed_by_tag(&self.cfg.selected_version).cloned() else {
+                self.alert(
+                    "No version selected",
+                    "Install and select a regular Windows LARP version first.",
+                );
+                return;
+            };
+            inst.root_dir
+        } else {
+            let Some(game) = resolve_game(&self.configured_game_path()) else {
+                self.alert(
+                    "Choose your game first",
+                    "Select the Windows game executable in Settings before installing OptiScaler for Proton.",
+                );
+                return;
+            };
+            let Some(parent) = game.parent() else {
+                self.alert(
+                    "Invalid game path",
+                    "The selected game executable has no parent folder.",
+                );
+                return;
+            };
+            parent.to_path_buf()
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(Mutex::new(("Starting".to_string(), 0u64, 0u64)));
         self.job = Some(InstallJob {
@@ -1258,7 +1625,7 @@ impl App {
         });
         self.log_line(&format!(
             "[launcher] Installing optional integrations into {}.\n",
-            inst.root_dir.display()
+            root.display()
         ));
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
@@ -1267,7 +1634,7 @@ impl App {
                     *current = (stage.to_string(), done, total);
                 }
             };
-            let result = match install_integrations(&inst.root_dir, selection, &report, &cancel) {
+            let result = match install_integrations(&root, selection, &report, &cancel, windows) {
                 Ok(()) => Ok(()),
                 Err(InstallError::Cancelled) => Err(None),
                 Err(InstallError::Failed(error)) => Err(Some(error)),
@@ -1371,6 +1738,9 @@ impl App {
             );
             return None;
         };
+        if !self.repair_amd_linux_game_settings() {
+            return None;
+        }
         let (env, errors) = build_env(&self.cfg);
         if !errors.is_empty() {
             self.page = Page::Settings;
@@ -1856,6 +2226,55 @@ impl App {
         }
     }
 
+    fn send_save_snapshot(&mut self, archive: &PathBuf, destination_tag: &str) {
+        if self.running.is_some() {
+            self.alert(
+                "Game is running",
+                "Stop the game before sending a save snapshot to another version.",
+            );
+            return;
+        }
+        let Some(destination_version) = self.installed_by_tag(destination_tag).cloned() else {
+            self.alert(
+                "Version not found",
+                format!("The destination version is no longer installed:\n{destination_tag}"),
+            );
+            return;
+        };
+        let destination = saves_dir_for(&destination_version.root_dir);
+        let channel = if self.is_neo() { "neo" } else { "regular" };
+        if destination.is_dir() {
+            if let Err(error) = snapshot_saves(
+                &destination,
+                channel,
+                destination_tag,
+                "before-snapshot-transfer",
+            ) {
+                self.alert(
+                    "Snapshot transfer stopped",
+                    format!("Could not back up the destination saves first:\n{error}"),
+                );
+                return;
+            }
+        }
+        match restore_saves(archive, &destination) {
+            Ok(count) => {
+                self.log_line(&format!(
+                    "[launcher] Sent save snapshot {} to {}.\n",
+                    archive.display(),
+                    destination_tag
+                ));
+                self.alert(
+                    "Snapshot sent",
+                    format!(
+                        "Restored {count} file(s) from the snapshot into {destination_tag}.\n\nA backup of the previous destination saves was created first."
+                    ),
+                );
+            }
+            Err(error) => self.alert("Snapshot transfer failed", error),
+        }
+    }
+
     fn apply(&mut self, act: Act) {
         match act {
             Act::Goto(p) => self.page = p,
@@ -1864,6 +2283,7 @@ impl App {
             Act::Refresh => self.refresh_releases(),
             Act::Install => self.start_install(),
             Act::InstallIntegrations => self.start_integration_install(),
+            Act::InstallRuntime(runtime) => self.install_runtime(runtime),
             Act::CancelInstall => {
                 if let Some(j) = &self.job {
                     j.cancel.store(true, Ordering::Relaxed);
@@ -1950,6 +2370,10 @@ impl App {
                 )),
                 Err(error) => self.alert("Snapshot delete failed", error.to_string()),
             },
+            Act::SendSaveSnapshot {
+                archive,
+                destination_tag,
+            } => self.send_save_snapshot(&archive, &destination_tag),
             Act::SelectSaveVersion(tag) => {
                 self.cfg.selected_version = tag;
                 self.page = Page::Saves;
@@ -2020,6 +2444,7 @@ impl App {
                     (Page::Play, "Play"),
                     (Page::Versions, "Versions"),
                     (Page::Saves, "Saves"),
+                    (Page::Runtimes, "Runtimes"),
                     (Page::Settings, "Settings"),
                     (Page::GameSettings, "Game settings"),
                     (Page::Logs, "Logs"),
@@ -2049,11 +2474,11 @@ impl App {
                         );
                     }
                     ui.painter().text(
-                        egui::pos2(rect.min.x + 20.0, rect.center().y),
+                        egui::pos2(rect.min.x + 16.0, rect.center().y),
                         Align2::LEFT_CENTER,
                         label,
                         FontId::proportional(16.0),
-                        if active { TEXT } else { MUTED },
+                        if active || resp.hovered() { TEXT } else { MUTED },
                     );
                     if resp
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2749,6 +3174,10 @@ impl App {
         let channel = if self.is_neo() { "neo" } else { "regular" };
         let selected = self.cfg.selected_version.clone();
         let installed = self.installed.clone();
+        let installed_tags: Vec<String> = installed
+            .iter()
+            .map(|version| version.meta.tag.clone())
+            .collect();
 
         egui::CentralPanel::default()
             .frame(page_frame(18, self.cfg.modern_ui))
@@ -2889,6 +3318,30 @@ impl App {
                                                         }
                                                         acts.push(Act::RestoreSave(snapshot.path.clone()));
                                                     }
+                                                    if installed_tags.len() > 1 {
+                                                        egui::ComboBox::from_id_salt(format!(
+                                                            "send_snapshot_to_{}",
+                                                            snapshot.path.display()
+                                                        ))
+                                                        .width(165.0)
+                                                        .selected_text("Send to version…")
+                                                        .show_ui(ui, |ui| {
+                                                            for destination_tag in &installed_tags {
+                                                                if destination_tag == &tag {
+                                                                    continue;
+                                                                }
+                                                                if ui
+                                                                    .selectable_label(false, destination_tag)
+                                                                    .clicked()
+                                                                {
+                                                                    acts.push(Act::SendSaveSnapshot {
+                                                                        archive: snapshot.path.clone(),
+                                                                        destination_tag: destination_tag.clone(),
+                                                                    });
+                                                                }
+                                                            }
+                                                        });
+                                                    }
                                                     if button(ui, "Delete snapshot").clicked() {
                                                         acts.push(Act::DeleteSaveSnapshot(snapshot.path.clone()));
                                                     }
@@ -2905,7 +3358,6 @@ impl App {
 
     fn page_settings(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let neo_before = self.cfg.neo_enabled;
-        let modern_before = self.cfg.modern_ui;
         let versions_path_before = self.cfg.versions_path.clone();
         let repo_before = self.active_repo();
         egui::CentralPanel::default()
@@ -2926,20 +3378,6 @@ impl App {
                         ui.label(RichText::new(format!("{} build", platform_label())).color(OK));
                         ui.label(muted(format!("GPU: {}", self.gpu.name)));
                         ui.label(muted("Only releases matching this platform and GPU are shown."));
-                    });
-                    ui.end_row();
-
-                    ui.label("Interface style");
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.cfg.modern_ui, true, "Modern");
-                            ui.selectable_value(&mut self.cfg.modern_ui, false, "Classic");
-                        });
-                        ui.label(muted(if self.cfg.modern_ui {
-                            "Modern is the recommended layout with clearer cards, spacing, and status indicators."
-                        } else {
-                            "Classic uses the compact layout from older launcher versions."
-                        }));
                     });
                     ui.end_row();
 
@@ -3183,24 +3621,6 @@ impl App {
                     });
                     ui.end_row();
 
-                    if cfg!(windows) && !self.is_neo() {
-                        ui.label("MFG Unlocker");
-                        ui.vertical(|ui| {
-                            ui.checkbox(&mut self.cfg.mfg_enabled, "Enable MFG Unlocker");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut self.cfg.mfg_dll_path).desired_width(390.0).hint_text("Path to MFGUnlocker.dll or winmm.dll"));
-                                if button(ui, "Choose DLL…").clicked() {
-                                    acts.push(Act::Browse(PickTarget::MfgFile));
-                                }
-                                if button(ui, "Install").clicked() {
-                                    acts.push(Act::InstallMfg);
-                                }
-                            });
-                            ui.label(muted("Copies your DLL to the selected version's Larp\\mfg folder and enables LARP_MFG_UNLOCKER=1."));
-                        });
-                        ui.end_row();
-                    }
-
                     ui.label("Releases from");
                     ui.vertical(|ui| {
                         let default_primary = if self.cfg.neo_enabled {
@@ -3287,7 +3707,7 @@ impl App {
                 });
             });
         });
-        if neo_before != self.cfg.neo_enabled || modern_before != self.cfg.modern_ui {
+        if neo_before != self.cfg.neo_enabled {
             setup_style(&self.ctx, self.cfg.neo_enabled, self.cfg.modern_ui);
         }
         if neo_before != self.cfg.neo_enabled {
@@ -3306,8 +3726,821 @@ impl App {
         }
     }
 
+    fn page_runtimes_v2(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let is_windows = cfg!(windows);
+        let optiscaler_supported = is_windows;
+        if !optiscaler_supported {
+            // The Linux/Proton LARP build uses its native FSR/FSR4 and MVFG
+            // paths. OptiScaler detection is intentionally inert there, so
+            // do not leave an old Linux config looking enabled.
+            self.cfg.optiscaler_enabled = false;
+        }
+        let native_dlss_available = self.gpu.vendor == "nvidia";
+        if !native_dlss_available {
+            self.cfg.dlss_enabled = false;
+        }
+        let neo = self.is_neo();
+        let target_root = if is_windows {
+            if neo {
+                None
+            } else {
+                self.installed_by_tag(&self.cfg.selected_version)
+                    .map(|installed| installed.root_dir.clone())
+            }
+        } else {
+            resolve_game(&self.configured_game_path())
+                .and_then(|game| game.parent().map(PathBuf::from))
+        };
+        let target_text = target_root
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| {
+                if is_windows {
+                    "Install and select a regular Windows LARP version".into()
+                } else {
+                    "Choose the Windows game executable in Settings".into()
+                }
+            });
+        let optiscaler_ready = optiscaler_supported
+            && target_root.as_ref().is_some_and(|root| {
+                if is_windows {
+                    root.join("bin").join("dxgi.dll").is_file()
+                } else {
+                    root.join("dxgi.dll").is_file()
+                }
+            });
+        let streamline_ready = is_windows
+            && target_root.as_ref().is_some_and(|root| {
+                [
+                    "sl.interposer.dll",
+                    "sl.common.dll",
+                    "sl.dlss_g.dll",
+                    "sl.reflex.dll",
+                    "sl.pcl.dll",
+                ]
+                .iter()
+                .all(|name| root.join("bin").join("streamline").join(name).is_file())
+            });
+        let mfg_ready = is_windows
+            && target_root.as_ref().is_some_and(|root| {
+                root.join("bin").join("winmm.dll").is_file()
+                    || root.join("mfg").join("MFGUnlocker.dll").is_file()
+                    || root.join("mfg").join("winmm.dll").is_file()
+            });
+        let integrations_allowed = self.cfg.third_party_integrations;
+        let idle = self.running.is_none() && self.job.is_none();
+        let can_install_runtime =
+            is_windows && idle && target_root.is_some() && integrations_allowed && !neo;
+        let can_install_system_runtime = idle && !neo;
+        let dlss_enabled = self.cfg.dlss_enabled;
+        let xess_enabled = self.cfg.xess_enabled;
+        let dittosr_enabled = self.cfg.dittosr_enabled;
+        let fidelityfx_enabled = self.cfg.fidelityfx_enabled;
+        let dxvk_enabled = self.cfg.dxvk_enabled;
+        let vkd3d_enabled = self.cfg.vkd3d_enabled;
+        let mangohud_enabled = self.cfg.mangohud_enabled;
+        let vkbasalt_enabled = self.cfg.vkbasalt_enabled;
+
+        egui::CentralPanel::default()
+            .frame(page_frame(18, self.cfg.modern_ui))
+            .show(ctx, |ui| {
+                page_heading(
+                    ui,
+                    "Runtimes",
+                    "Install and enable verified upscaling, frame-generation, and compatibility runtimes.",
+                    self.accent(),
+                    self.cfg.modern_ui,
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("runtimes_page_scroll_v2")
+                    .max_height(ui.available_height())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                badge(ui, platform_label(), self.accent());
+                                badge(ui, format!("GPU: {}", self.gpu.vendor), MUTED);
+                                if !self.cfg.selected_version.is_empty() {
+                                    ui.label(muted(format!("Selected LARP: {}", self.cfg.selected_version)));
+                                }
+                            });
+                            ui.label(muted(format!("Runtime target: {target_text}")));
+                            ui.label(muted("Verified downloads require a SHA-256 checksum before extraction."));
+                            if !native_dlss_available {
+                                ui.label(RichText::new("Native DLSS is unavailable because no NVIDIA GPU was detected. The DLSS row is disabled; use FSR, XeSS, or DittoSR instead.").color(WARN));
+                            }
+                            if is_windows && neo {
+                                ui.label(RichText::new("Neo uses its own native layout; regular DLL integrations are disabled for this build.").color(WARN));
+                            }
+                        });
+                        ui.add_space(10.0);
+                        card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                            ui.label(RichText::new("Runtime safety").size(17.0).strong());
+                            ui.label(muted("Third-party integrations are disabled by default. Enable this switch before using Install or enabling an optional DLL runtime."));
+                            ui.checkbox(&mut self.cfg.third_party_integrations, "Allow third-party runtime integrations");
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.add_enabled(
+                                    idle && target_root.is_some() && integrations_allowed && !neo,
+                                    egui::Button::new("Install / update selected"),
+                                ).clicked() {
+                                    acts.push(Act::InstallIntegrations);
+                                }
+                                if self.job.as_ref().is_some_and(|job| job.tag == "optional integrations") {
+                                    ui.label(muted("Installing…"));
+                                    if button(ui, "Cancel").clicked() {
+                                        acts.push(Act::CancelInstall);
+                                    }
+                                }
+                                if button(ui, "Game settings").clicked() {
+                                    acts.push(Act::Goto(Page::GameSettings));
+                                }
+                            });
+                            if target_root.is_none() {
+                                ui.label(RichText::new(target_text.clone()).color(WARN));
+                            }
+                            if !integrations_allowed {
+                                ui.label(RichText::new("Enable the safety switch before installing or activating third-party runtimes.").color(WARN));
+                            }
+                        });
+                        ui.add_space(10.0);
+
+                        if native_dlss_available {
+                            runtime_row(
+                                ui,
+                                "NVIDIA DLSS / DLSS-G",
+                                if dlss_enabled { "ENABLED" } else { "AVAILABLE" },
+                                if dlss_enabled { OK } else { self.accent() },
+                                "NVIDIA DLSS, Ray Reconstruction, and Frame Generation runtime integration.",
+                                "NVIDIA GPU required. DLLs are not redistributed by the launcher.",
+                                "https://github.com/NVIDIA/DLSS",
+                                Some(&mut self.cfg.dlss_enabled),
+                                integrations_allowed,
+                                Some(Act::InstallRuntime(RuntimeKind::Dlss)),
+                                can_install_system_runtime,
+                                acts,
+                            );
+                        }
+                        runtime_row(
+                            ui,
+                            "OptiScaler",
+                            if !optiscaler_supported {
+                                "LINUX UNSUPPORTED"
+                            } else if optiscaler_ready {
+                                "INSTALLED"
+                            } else {
+                                "INSTALLABLE"
+                            },
+                            if !optiscaler_supported {
+                                MUTED
+                            } else if optiscaler_ready {
+                                OK
+                            } else {
+                                self.accent()
+                            },
+                            if optiscaler_supported {
+                                "Middleware for compatible DLSS, FSR, and XeSS inputs, including frame-generation translation."
+                            } else {
+                                "OptiScaler is not supported by the current Linux/Proton LARP build."
+                            },
+                            if optiscaler_supported {
+                                "Installs into the selected regular Windows LARP build."
+                            } else {
+                                "Use LARP's built-in FSR/FSR4 or MVFG runtimes on Linux."
+                            },
+                            "https://github.com/OptiScaler/OptiScaler",
+                            if optiscaler_supported {
+                                Some(&mut self.cfg.optiscaler_enabled)
+                            } else {
+                                None
+                            },
+                            integrations_allowed && !neo && optiscaler_supported,
+                            optiscaler_supported.then_some(Act::InstallRuntime(RuntimeKind::OptiScaler)),
+                            can_install_runtime && optiscaler_supported,
+                            acts,
+                        );
+                        runtime_row(
+                            ui,
+                            "DittoSR",
+                            if dittosr_enabled { "ENABLED" } else { "GAME INTEGRATED" },
+                            if dittosr_enabled { OK } else { MUTED },
+                            "DittoSR upscaling option exposed by LARP's game settings.",
+                            "The launcher enables the setting but does not redistribute a game-owned DittoSR DLL.",
+                            "https://github.com/Vancete/DittoSR",
+                            Some(&mut self.cfg.dittosr_enabled),
+                            integrations_allowed,
+                            Some(Act::InstallRuntime(RuntimeKind::DittoSr)),
+                            can_install_system_runtime,
+                            acts,
+                        );
+                        if is_windows {
+                            runtime_row(
+                                ui,
+                                "NVIDIA Streamline",
+                                if streamline_ready { "INSTALLED" } else { "WINDOWS" },
+                                if streamline_ready { OK } else { self.accent() },
+                                "NVIDIA middleware for DLSS, Reflex, and frame-generation integrations.",
+                                "Windows regular builds only.",
+                                "https://github.com/NVIDIA-RTX/Streamline",
+                                Some(&mut self.cfg.streamline_enabled),
+                                integrations_allowed && !neo,
+                                Some(Act::InstallRuntime(RuntimeKind::Streamline)),
+                                can_install_runtime,
+                                acts,
+                            );
+                            runtime_row(
+                                ui,
+                                "MFG Unlocker",
+                                if mfg_ready { "INSTALLED" } else { "WINDOWS" },
+                                if mfg_ready { OK } else { self.accent() },
+                                "Optional MFG Unlocker integration for supported offline Windows games.",
+                                "Select a DLL below or use the verified automatic integration installer.",
+                                "https://github.com/dashdogy/MFG-Unlocker",
+                                Some(&mut self.cfg.mfg_enabled),
+                                integrations_allowed && !neo,
+                                Some(Act::InstallRuntime(RuntimeKind::MfgUnlocker)),
+                                can_install_runtime,
+                                acts,
+                            );
+                        }
+                        runtime_row(
+                            ui,
+                            "Intel XeSS / XeFG",
+                            if xess_enabled { "ENABLED" } else { "AVAILABLE" },
+                            if xess_enabled { OK } else { MUTED },
+                            "Intel XeSS upscaling, XeFG frame generation, and XeLL runtime integration.",
+                            "XeFG is limited to 2× frame generation in the game settings.",
+                            "https://github.com/intel/xess",
+                            Some(&mut self.cfg.xess_enabled),
+                            integrations_allowed,
+                            Some(Act::InstallRuntime(RuntimeKind::XeSs)),
+                            can_install_runtime,
+                            acts,
+                        );
+                        runtime_row(
+                            ui,
+                            "AMD FSR 4 / FidelityFX",
+                            if self.cfg.fsr4_enabled || fidelityfx_enabled { "ENABLED" } else { "AVAILABLE" },
+                            if self.cfg.fsr4_enabled || fidelityfx_enabled { OK } else { MUTED },
+                            if is_windows {
+                                "AMD FSR and FidelityFX runtime family, including FSR4 upscaling and frame-generation components for supported games."
+                            } else {
+                                "AMD FSR and FidelityFX runtime family, including the FSR4 Proton upgrade path."
+                            },
+                            if is_windows {
+                                "FSR frame generation is limited to 2×. FSR4 requires a supported AMD GPU, driver, and game integration."
+                            } else {
+                                "FSR frame generation is limited to 2×. Linux FSR4 needs a current Proton/VKD3D and compatible Mesa/GPU support."
+                            },
+                            "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK",
+                            Some(&mut self.cfg.fsr4_enabled),
+                            integrations_allowed,
+                            Some(Act::InstallRuntime(RuntimeKind::Fsr4)),
+                            can_install_system_runtime,
+                            acts,
+                        );
+                        if !is_windows {
+                            runtime_row(
+                                ui,
+                                "DXVK",
+                                if dxvk_enabled { "ENABLED" } else { "DISABLED" },
+                                if dxvk_enabled { OK } else { WARN },
+                                "Direct3D 8/9/10/11 to Vulkan translation used by Proton and Wine.",
+                                "Linux uses Proton's bundled DXVK; the launcher does not replace system files.",
+                                "https://github.com/doitsujin/dxvk",
+                                Some(&mut self.cfg.dxvk_enabled),
+                                integrations_allowed,
+                                None,
+                                false,
+                                acts,
+                            );
+                            runtime_row(
+                                ui,
+                                "VKD3D-Proton",
+                                if vkd3d_enabled { "ENABLED" } else { "DISABLED" },
+                                if vkd3d_enabled { OK } else { WARN },
+                                "Direct3D 12 to Vulkan translation used by Proton.",
+                                "Linux uses the selected Proton build, especially for FSR4 compatibility.",
+                                "https://github.com/HansKristian-Work/vkd3d-proton",
+                                Some(&mut self.cfg.vkd3d_enabled),
+                                integrations_allowed,
+                                None,
+                                false,
+                                acts,
+                            );
+                        }
+                        if !is_windows {
+                            runtime_row(ui, "MangoHud", if mangohud_enabled { "ENABLED" } else { "SYSTEM" }, if mangohud_enabled { OK } else { MUTED }, "Linux performance overlay for FPS, frametime, CPU, and GPU metrics.", "Install it from your distribution, then enable it here.", "https://github.com/flightlessmango/MangoHud", Some(&mut self.cfg.mangohud_enabled), integrations_allowed, None, false, acts);
+                            runtime_row(ui, "vkBasalt", if vkbasalt_enabled { "ENABLED" } else { "SYSTEM" }, if vkbasalt_enabled { OK } else { MUTED }, "Linux Vulkan post-processing layer for sharpening and effects.", "Install it from your distribution, then enable it here.", "https://github.com/DadSchoorse/vkBasalt", Some(&mut self.cfg.vkbasalt_enabled), integrations_allowed, None, false, acts);
+                        }
+                        runtime_row(
+                            ui,
+                            "AMD FSR 3 / FidelityFX",
+                            if fidelityfx_enabled { "ENABLED" } else { "GAME INTEGRATED" },
+                            if fidelityfx_enabled { OK } else { MUTED },
+                            "Open FidelityFX SDK integration for game-provided DirectX 12 and Vulkan effects.",
+                            "The launcher links the original source and does not redistribute game-owned effect DLLs.",
+                            "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK",
+                            Some(&mut self.cfg.fidelityfx_enabled),
+                            integrations_allowed,
+                            None,
+                            false,
+                            acts,
+                        );
+                        if !native_dlss_available {
+                            runtime_row(
+                                ui,
+                                "NVIDIA DLSS / DLSS-G",
+                                "UNAVAILABLE",
+                                MUTED,
+                                "NVIDIA DLSS, Ray Reconstruction, and Frame Generation runtime integration.",
+                                "Unavailable without an NVIDIA GPU. Use FSR, XeSS, or DittoSR instead.",
+                                "https://github.com/NVIDIA/DLSS",
+                                None,
+                                false,
+                                None,
+                                false,
+                                acts,
+                            );
+                        }
+                        if !is_windows {
+                            runtime_row(
+                                ui,
+                                "Proton / VKD3D",
+                                "SYSTEM",
+                                MUTED,
+                                "Windows compatibility runtime used to run LARP on Linux.",
+                                "Select the Proton build in Settings; the launcher does not overwrite Proton files.",
+                                "https://github.com/ValveSoftware/Proton",
+                                None,
+                                false,
+                                None,
+                                false,
+                                acts,
+                            );
+                        }
+                        if is_windows {
+                            runtime_row(
+                                ui,
+                                "DXVK",
+                                "PROTON ONLY",
+                                MUTED,
+                                "Direct3D 8/9/10/11 to Vulkan translation used by Proton and Wine.",
+                                "Not selectable in the Windows launcher; use the native Windows game runtime.",
+                                "https://github.com/doitsujin/dxvk",
+                                None,
+                                false,
+                                None,
+                                false,
+                                acts,
+                            );
+                            runtime_row(
+                                ui,
+                                "VKD3D-Proton",
+                                "PROTON ONLY",
+                                MUTED,
+                                "Direct3D 12 to Vulkan translation used by Proton.",
+                                "Not selectable in the Windows launcher; use the native Windows game runtime.",
+                                "https://github.com/HansKristian-Work/vkd3d-proton",
+                                None,
+                                false,
+                                None,
+                                false,
+                                acts,
+                            );
+                        }
+                    });
+            });
+    }
+
+    fn page_runtimes(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let is_windows = cfg!(windows);
+        let native_dlss_available = !matches!(self.gpu.vendor.as_str(), "amd" | "intel");
+        if !native_dlss_available {
+            self.cfg.dlss_enabled = false;
+        }
+        let target_root = if is_windows {
+            if self.is_neo() {
+                None
+            } else {
+                self.installed_by_tag(&self.cfg.selected_version)
+                    .map(|installed| installed.root_dir.clone())
+            }
+        } else {
+            resolve_game(&self.configured_game_path())
+                .and_then(|game| game.parent().map(PathBuf::from))
+        };
+        let target_text = target_root
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| {
+                if is_windows {
+                    "Install and select a regular Windows LARP version".into()
+                } else {
+                    "Choose the Windows game executable in Settings".into()
+                }
+            });
+        let optiscaler_path = target_root.as_ref().map(|root| {
+            if is_windows {
+                root.join("bin").join("dxgi.dll")
+            } else {
+                root.join("dxgi.dll")
+            }
+        });
+        let optiscaler_ready = optiscaler_path.as_ref().is_some_and(|path| path.is_file());
+        let streamline_ready = is_windows
+            && target_root.as_ref().is_some_and(|root| {
+                [
+                    "sl.interposer.dll",
+                    "sl.common.dll",
+                    "sl.dlss_g.dll",
+                    "sl.reflex.dll",
+                    "sl.pcl.dll",
+                ]
+                .iter()
+                .all(|name| root.join("bin").join("streamline").join(name).is_file())
+            });
+        let mfg_ready = is_windows
+            && target_root.as_ref().is_some_and(|root| {
+                root.join("bin").join("winmm.dll").is_file()
+                    || root.join("mfg").join("MFGUnlocker.dll").is_file()
+                    || root.join("mfg").join("winmm.dll").is_file()
+            });
+        let integrations_allowed = self.cfg.third_party_integrations;
+        let dlss_enabled = self.cfg.dlss_enabled;
+        let xess_enabled = self.cfg.xess_enabled;
+        let fidelityfx_enabled = self.cfg.fidelityfx_enabled;
+        let dxvk_enabled = self.cfg.dxvk_enabled;
+        let vkd3d_enabled = self.cfg.vkd3d_enabled;
+        let mangohud_enabled = self.cfg.mangohud_enabled;
+        let vkbasalt_enabled = self.cfg.vkbasalt_enabled;
+        let selection = self.integration_selection();
+        let can_install = target_root.is_some()
+            && self.running.is_none()
+            && self.job.is_none()
+            && selection.any();
+
+        egui::CentralPanel::default()
+            .frame(page_frame(18, self.cfg.modern_ui))
+            .show(ctx, |ui| {
+                page_heading(
+                    ui,
+                    "Runtimes",
+                    if is_windows {
+                        "Manage optional upscaling, frame-generation, and middleware runtimes for Windows."
+                    } else {
+                        "Manage Proton/Wine runtimes and upscaling middleware for Linux."
+                    },
+                    self.accent(),
+                    self.cfg.modern_ui,
+                );
+
+                egui::ScrollArea::vertical()
+                    .id_salt("runtimes_page_scroll")
+                    .max_height(ui.available_height())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                badge(ui, platform_label(), self.accent());
+                                badge(ui, format!("GPU: {}", self.gpu.vendor), MUTED);
+                                if !self.cfg.selected_version.is_empty() {
+                                    ui.label(muted(format!(
+                                        "Selected LARP: {}",
+                                        self.cfg.selected_version
+                                    )));
+                                }
+                            });
+                            ui.label(muted(format!("Runtime target: {target_text}")));
+                            if is_windows && self.is_neo() {
+                                ui.label(RichText::new("Neo does not use the regular DLL runtime layout.").color(WARN));
+                            } else if !is_windows {
+                                ui.label(muted("This Linux LARP build uses its native FSR/FSR4 and MVFG paths; OptiScaler is unavailable here."));
+                            }
+                        });
+                        ui.add_space(10.0);
+
+                        card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                            ui.label(RichText::new("Optional runtime controls").size(17.0).strong());
+                            ui.label(muted("Third-party integrations are disabled by default. Enable this safety switch before installing or activating any optional runtime."));
+                            ui.label(muted("Every downloadable GitHub package must provide a SHA-256 digest or sidecar checksum; the launcher verifies it before extraction and keeps the previous files backed up."));
+                            ui.add_space(6.0);
+                            ui.checkbox(
+                                &mut self.cfg.third_party_integrations,
+                                "Allow third-party runtime integrations",
+                            );
+                            let can_enable = integrations_allowed && !(is_windows && self.is_neo());
+                            ui.add_enabled_ui(can_enable, |ui| {
+                                if is_windows {
+                                    ui.checkbox(&mut self.cfg.optiscaler_enabled, "Enable OptiScaler");
+                                    ui.checkbox(&mut self.cfg.streamline_enabled, "Enable NVIDIA Streamline");
+                                    ui.checkbox(&mut self.cfg.mfg_enabled, "Enable MFG Unlocker");
+                                    ui.separator();
+                                    ui.label(muted("Verified vendor runtime availability"));
+                                    if native_dlss_available {
+                                        ui.checkbox(&mut self.cfg.dlss_enabled, "Enable NVIDIA DLSS / DLSS-G");
+                                    } else {
+                                        ui.label(muted("Native NVIDIA DLSS is unavailable on this GPU."));
+                                    }
+                                    ui.checkbox(&mut self.cfg.xess_enabled, "Enable Intel XeSS / XeFG");
+                                    ui.checkbox(&mut self.cfg.fidelityfx_enabled, "Enable AMD FidelityFX / FSR");
+                                } else {
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Checkbox::new(
+                                            &mut self.cfg.optiscaler_enabled,
+                                            "Enable OptiScaler (Linux unsupported)",
+                                        ),
+                                    );
+                                    ui.label(muted("Streamline, MFG Unlocker, and OptiScaler are unavailable in the Linux LARP build."));
+                                    ui.checkbox(&mut self.cfg.fsr4_enabled, "Enable FSR4 Proton upgrade");
+                                    if native_dlss_available {
+                                        ui.checkbox(&mut self.cfg.dlss_enabled, "Enable NVIDIA DLSS runtime availability");
+                                    } else {
+                                        ui.label(muted("Native NVIDIA DLSS is unavailable on this GPU; use the built-in FSR/FSR4 or MVFG paths."));
+                                    }
+                                    ui.checkbox(&mut self.cfg.xess_enabled, "Enable Intel XeSS / XeFG runtime availability");
+                                    ui.checkbox(&mut self.cfg.fidelityfx_enabled, "Enable AMD FidelityFX / FSR runtime availability");
+                                    ui.separator();
+                                    ui.label(muted("Proton and Linux Vulkan layers"));
+                                    ui.checkbox(&mut self.cfg.dxvk_enabled, "Use Proton's DXVK runtime");
+                                    ui.checkbox(&mut self.cfg.vkd3d_enabled, "Use Proton's VKD3D-Proton runtime");
+                                    ui.checkbox(&mut self.cfg.mangohud_enabled, "Enable MangoHud overlay");
+                                    ui.checkbox(&mut self.cfg.vkbasalt_enabled, "Enable vkBasalt layer");
+                                }
+                            });
+                            if is_windows {
+                                ui.label(muted("OptiScaler, Streamline, and MFG Unlocker can be installed into the selected regular Windows LARP build. Vendor SDK/runtime entries are enabled for game integrations and are never bundled by the launcher."));
+                            } else {
+                                ui.label(muted("OptiScaler is unavailable in the Linux LARP build. DXVK and VKD3D-Proton are supplied by Proton; MangoHud and vkBasalt must be installed by the Linux package manager or from their verified upstream release."));
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        can_install,
+                                        egui::Button::new(if is_windows {
+                                            "Install / update selected runtimes"
+                                        } else {
+                                            "Install / update OptiScaler"
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    acts.push(Act::InstallIntegrations);
+                                }
+                                if self
+                                    .job
+                                    .as_ref()
+                                    .is_some_and(|job| job.tag == "optional integrations")
+                                {
+                                    ui.label(muted("Installing…"));
+                                    if button(ui, "Cancel").clicked() {
+                                        acts.push(Act::CancelInstall);
+                                    }
+                                }
+                                if button(ui, "Game settings").clicked() {
+                                    acts.push(Act::Goto(Page::GameSettings));
+                                }
+                            });
+                            if target_root.is_none() {
+                                ui.label(RichText::new(target_text.clone()).color(WARN));
+                            }
+                            if !integrations_allowed {
+                                ui.label(RichText::new("No runtime will be installed until you enable the safety switch.").color(WARN).size(12.5));
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(if optiscaler_ready {
+                                    RichText::new("OptiScaler ready").color(OK)
+                                } else {
+                                    RichText::new("OptiScaler not installed").color(MUTED)
+                                });
+                                if is_windows {
+                                    ui.label("•");
+                                    ui.label(if streamline_ready {
+                                        RichText::new("Streamline ready").color(OK)
+                                    } else {
+                                        RichText::new("Streamline not installed").color(MUTED)
+                                    });
+                                    ui.label("•");
+                                    ui.label(if mfg_ready {
+                                        RichText::new("MFG Unlocker ready").color(OK)
+                                    } else {
+                                        RichText::new("MFG Unlocker not installed").color(MUTED)
+                                    });
+                                }
+                            });
+                            if is_windows {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.cfg.mfg_dll_path)
+                                            .desired_width(390.0)
+                                            .hint_text("Path to MFGUnlocker.dll or winmm.dll"),
+                                    );
+                                    if button(ui, "Choose DLL…").clicked() {
+                                        acts.push(Act::Browse(PickTarget::MfgFile));
+                                    }
+                                    if button(ui, "Install").clicked() {
+                                        acts.push(Act::InstallMfg);
+                                    }
+                                });
+                                ui.label(muted("The manual MFG installer copies your DLL to the selected build's mfg folder and enables it for the next launch."));
+                            }
+                            ui.label(RichText::new("These modifications can break games or trigger anti-cheat systems. Use them only with offline or explicitly supported games.").color(WARN).size(12.5));
+                        });
+                        ui.add_space(10.0);
+
+                        runtime_card(
+                            ui,
+                            "NVIDIA DLSS / DLSS-G",
+                            if !native_dlss_available {
+                                "NVIDIA ONLY"
+                            } else if dlss_enabled {
+                                "ENABLED"
+                            } else {
+                                "AVAILABLE"
+                            },
+                            if !native_dlss_available {
+                                MUTED
+                            } else if dlss_enabled {
+                                OK
+                            } else {
+                                MUTED
+                            },
+                            "Official NVIDIA DLSS, Ray Reconstruction, and Frame Generation runtime files for games that already support the matching interfaces.",
+                            if native_dlss_available {
+                                "Windows or Proton game integration required. The launcher will only accept a GitHub release asset with a SHA-256 digest; it does not redistribute NVIDIA DLLs."
+                            } else {
+                                "Native DLSS requires an NVIDIA GPU. AMD/Intel users should use FSR/FSR4; OptiScaler can translate compatible game DLSS inputs when its output runtime is installed."
+                            },
+                            "https://github.com/NVIDIA/DLSS",
+                            acts,
+                        );
+                        runtime_card(
+                            ui,
+                            "OptiScaler",
+                            if optiscaler_ready { "INSTALLED" } else { "INSTALLABLE" },
+                            if optiscaler_ready { OK } else { self.accent() },
+                            if is_windows {
+                                "Middleware that can replace DLSS, FSR, or XeSS inputs and expose FSR/XeSS frame-generation paths."
+                            } else {
+                                "Proton/Wine middleware for Windows LARP games; the launcher installs it next to the game executable and adds the Wine DLL override."
+                            },
+                            "FSR4 and XeSS still depend on the game input, Proton/Wine, GPU, and OptiScaler compatibility list.",
+                            "https://github.com/OptiScaler/OptiScaler",
+                            acts,
+                        );
+                        if is_windows {
+                            runtime_card(
+                                ui,
+                                "NVIDIA Streamline",
+                                if streamline_ready { "INSTALLED" } else { "WINDOWS" },
+                                if streamline_ready { OK } else { self.accent() },
+                                "NVIDIA's middleware for DLSS, Reflex, and frame-generation feature integrations.",
+                                "Windows regular builds only; the upstream release archive contains the runtime DLLs.",
+                                "https://github.com/NVIDIA-RTX/Streamline",
+                                acts,
+                            );
+                            runtime_card(
+                                ui,
+                                "MFG Unlocker",
+                                if mfg_ready { "INSTALLED" } else { "WINDOWS" },
+                                if mfg_ready { OK } else { self.accent() },
+                                "Optional MFG Unlocker DLL integration for supported offline Windows games.",
+                                "Windows regular builds only. Select the DLL above or use the automatic MFG release installer.",
+                                "https://github.com/dashdogy/MFG-Unlocker",
+                                acts,
+                            );
+                        } else {
+                            runtime_card(
+                                ui,
+                                "Proton / VKD3D",
+                                "SYSTEM",
+                                MUTED,
+                                "The compatibility runtime that runs the Windows LARP executable on Linux.",
+                                "Use a current Proton build for FSR4; the selected Proton path remains in Settings.",
+                                "https://github.com/ValveSoftware/Proton",
+                                acts,
+                            );
+                        }
+                        runtime_card(
+                            ui,
+                            "Intel XeSS / XeFG",
+                            if xess_enabled { "ENABLED" } else { "AVAILABLE" },
+                            if xess_enabled { OK } else { MUTED },
+                            "Official Intel XeSS Super Resolution, XeSS Frame Generation, and XeLL runtime files for supported game integrations.",
+                            "Works only when the game exposes a compatible XeSS interface. The launcher will require a verified GitHub release asset before downloading.",
+                            "https://github.com/intel/xess",
+                            acts,
+                        );
+                        runtime_card(
+                            ui,
+                            "AMD FSR 4 / FidelityFX",
+                            if self.cfg.fsr4_enabled || fidelityfx_enabled { "ENABLED" } else { "AVAILABLE" },
+                            if self.cfg.fsr4_enabled || fidelityfx_enabled { OK } else { MUTED },
+                            "AMD's official FSR and FidelityFX SDK runtime family, including FSR 4 and frame-generation components.",
+                            if !is_windows {
+                                "Linux Proton needs a current VKD3D/Proton build; FSR4-FG also needs Mesa 25.2+ and a Windows 11 prefix."
+                            } else {
+                                "FSR4 and FSR frame generation depend on the game's integration and AMD hardware/driver requirements."
+                            },
+                            "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK",
+                            acts,
+                        );
+                        runtime_card(
+                            ui,
+                            "DXVK",
+                            if is_windows { "PROTON ONLY" } else if dxvk_enabled { "ENABLED" } else { "DISABLED" },
+                            if is_windows { MUTED } else if dxvk_enabled { OK } else { WARN },
+                            "Open-source Direct3D 8/9/10/11-to-Vulkan runtime used by Proton and Wine.",
+                            if is_windows {
+                                "Windows builds should use the native game runtime. Linux uses Proton's bundled DXVK; the launcher does not overwrite system Proton files."
+                            } else {
+                                "Use the selected Proton build. The launcher does not replace Proton's DXVK DLLs inside the Steam tool folder."
+                            },
+                            "https://github.com/doitsujin/dxvk",
+                            acts,
+                        );
+                        runtime_card(
+                            ui,
+                            "VKD3D-Proton",
+                            if is_windows { "PROTON ONLY" } else if vkd3d_enabled { "ENABLED" } else { "DISABLED" },
+                            if is_windows { MUTED } else if vkd3d_enabled { OK } else { WARN },
+                            "Open-source Direct3D 12-to-Vulkan runtime used by Proton.",
+                            if is_windows {
+                                "Windows use is primarily for development. Linux should use the current Proton package, especially for FSR4 compatibility."
+                            } else {
+                                "The launcher keeps Proton selection in Settings and does not overwrite the Proton installation."
+                            },
+                            "https://github.com/HansKristian-Work/vkd3d-proton",
+                            acts,
+                        );
+                        if !is_windows {
+                            runtime_card(
+                                ui,
+                                "Proton",
+                                if self.cfg.proton_path.trim().is_empty() { "AUTO" } else { "SELECTED" },
+                                self.accent(),
+                                "Valve's Windows compatibility runtime and the normal source of DXVK and VKD3D-Proton for this launcher.",
+                                "Select a current Proton build in Settings. FSR4 requires a recent Proton/VKD3D version and compatible Mesa/GPU support.",
+                                "https://github.com/ValveSoftware/Proton",
+                                acts,
+                            );
+                            runtime_card(
+                                ui,
+                                "MangoHud",
+                                if mangohud_enabled { "ENABLED" } else { "SYSTEM" },
+                                if mangohud_enabled { OK } else { MUTED },
+                                "Linux Vulkan/OpenGL performance overlay for FPS, frametime, CPU, and GPU metrics.",
+                                "Install it from your distribution or the upstream signed release, then enable it above. The launcher sets MANGOHUD=1 only when explicitly enabled.",
+                                "https://github.com/flightlessmango/MangoHud",
+                                acts,
+                            );
+                            runtime_card(
+                                ui,
+                                "vkBasalt",
+                                if vkbasalt_enabled { "ENABLED" } else { "SYSTEM" },
+                                if vkbasalt_enabled { OK } else { MUTED },
+                                "Linux Vulkan post-processing layer for sharpening and visual effects.",
+                                "Install it from your distribution or the upstream release, then enable it above. The launcher sets ENABLE_VKBASALT=1 only when explicitly enabled.",
+                                "https://github.com/DadSchoorse/vkBasalt",
+                                acts,
+                            );
+                        }
+                        runtime_card(
+                            ui,
+                            "AMD FSR 3 / FidelityFX",
+                            if fidelityfx_enabled { "ENABLED" } else { "GAME INTEGRATED" },
+                            if fidelityfx_enabled { OK } else { MUTED },
+                            "The open FidelityFX SDK supports DirectX 12 and Vulkan, but its effect DLLs belong to the game integration rather than the launcher.",
+                            "The launcher links the original GitHub source and requires a SHA-256 release asset before any package download.",
+                            "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK",
+                            acts,
+                        );
+                    });
+            });
+    }
+
     fn page_game_settings(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         self.ensure_game_settings_loaded();
+        let is_linux = !cfg!(windows);
+        let is_amd_linux = is_linux && self.gpu.vendor == "amd";
+        let native_dlss_available = self.gpu.vendor == "nvidia";
+        if is_amd_linux {
+            let _ = self.repair_amd_linux_game_settings();
+        }
+        self.enforce_frame_generation_limit();
+        let frame_generation_choices = if self.frame_generation_limited() {
+            vec![("default", "Default / Off"), ("off", "Off"), ("2x", "2x")]
+        } else {
+            vec![
+                ("default", "Default / Off"),
+                ("off", "Off"),
+                ("2x", "2x"),
+                ("3x", "3x"),
+                ("4x", "4x"),
+                ("5x", "5x"),
+                ("6x", "6x"),
+            ]
+        };
         let path = self.game_settings_path();
         let path_text = path
             .as_ref()
@@ -3316,33 +4549,6 @@ impl App {
         let can_edit = path.is_some();
         let can_save = can_edit && self.running.is_none();
         let dirty = self.game_settings_text != self.game_settings_saved_text;
-        let is_linux = !cfg!(windows);
-        let integration_root = if cfg!(windows) && !self.is_neo() {
-            self.installed_by_tag(&self.cfg.selected_version)
-                .map(|installed| installed.root_dir.clone())
-        } else {
-            None
-        };
-        let streamline_ready = integration_root.as_ref().is_some_and(|root| {
-            [
-                "sl.interposer.dll",
-                "sl.common.dll",
-                "sl.dlss_g.dll",
-                "sl.reflex.dll",
-                "sl.pcl.dll",
-            ]
-            .iter()
-            .all(|name| root.join("bin").join("streamline").join(name).is_file())
-        });
-        let optiscaler_ready = integration_root
-            .as_ref()
-            .is_some_and(|root| root.join("bin").join("dxgi.dll").is_file());
-        let mfg_ready = integration_root.as_ref().is_some_and(|root| {
-            root.join("bin").join("winmm.dll").is_file()
-                || root.join("mfg").join("MFGUnlocker.dll").is_file()
-                || root.join("mfg").join("winmm.dll").is_file()
-        });
-
         egui::CentralPanel::default()
             .frame(page_frame(18, self.cfg.modern_ui))
             .show(ctx, |ui| {
@@ -3378,6 +4584,18 @@ impl App {
                     } else {
                         "Windows path: <selected LARP build folder>\\options.ini. Use key = value lines."
                     }));
+                    if !native_dlss_available {
+                        ui.label(
+                            RichText::new(
+                                if is_amd_linux {
+                                    "AMD GPU detected: native DLSS is unavailable. The launcher uses FSR here; enable FSR4 and run LARP setup once. OptiScaler can translate compatible game DLSS inputs, but it still needs a supported FSR/XeSS output runtime."
+                                } else {
+                                    "Native DLSS is unavailable because no NVIDIA GPU was detected. Choose FSR, XeSS, or DittoSR instead."
+                                },
+                            )
+                            .color(WARN),
+                        );
+                    }
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         if button(ui, "Reload").clicked() {
@@ -3490,19 +4708,32 @@ impl App {
                                 );
                                 ui.end_row();
 
+                                let upscaler_choices = if !native_dlss_available {
+                                    vec![
+                                        ("default", "Default"),
+                                        ("off", "Off"),
+                                        ("fsr", "AMD FSR (FSR4 via Proton)"),
+                                        ("xess", "Intel XeSS (runtime/native)"),
+                                        ("dittosr", "DittoSR"),
+                                    ]
+                                } else {
+                                    vec![
+                                        ("default", "Default"),
+                                        ("off", "Off"),
+                                        ("dlss", "NVIDIA DLSS"),
+                                        ("fsr", "AMD FSR"),
+                                        ("fsr4", "AMD FSR 4 (runtime/native)"),
+                                        ("xess", "Intel XeSS (runtime/native)"),
+                                        ("dittosr", "DittoSR"),
+                                    ]
+                                };
                                 self.game_setting_combo(
                                     ui,
                                     "game_upscaler",
                                     "Upscaler",
                                     "upscaler",
                                     "LARP_UPSCALER",
-                                    &[
-                                        ("default", "Default"),
-                                        ("off", "Off"),
-                                        ("dlss", "NVIDIA DLSS"),
-                                        ("fsr", "AMD FSR"),
-                                        ("dittosr", "DittoSR"),
-                                    ],
+                                    &upscaler_choices,
                                 );
                                 self.game_setting_combo(
                                     ui,
@@ -3528,15 +4759,7 @@ impl App {
                                     "Frame generation",
                                     "frame_generation",
                                     "LARP_FRAME_GENERATION",
-                                    &[
-                                        ("default", "Default / Off"),
-                                        ("off", "Off"),
-                                        ("2x", "2x"),
-                                        ("3x", "3x"),
-                                        ("4x", "4x"),
-                                        ("5x", "5x"),
-                                        ("6x", "6x"),
-                                    ],
+                                    &frame_generation_choices,
                                 );
                                 self.game_setting_combo(
                                     ui,
@@ -3544,13 +4767,23 @@ impl App {
                                     "Frame generator",
                                     "frame_generator",
                                     "LARP_FRAME_GENERATOR",
-                                    &[
-                                        ("default", "Default"),
-                                        ("dlss", "DLSS"),
-                                        ("fsr", "FSR"),
-                                        ("mvfg", "MVFG"),
-                                        ("ditto", "DittoSR"),
-                                    ],
+                                    if !native_dlss_available {
+                                        &[
+                                            ("default", "Default"),
+                                            ("fsr", "FSR / FSR4 via Proton"),
+                                            ("xess", "XeFG"),
+                                            ("mvfg", "MVFG"),
+                                        ]
+                                    } else {
+                                        &[
+                                            ("default", "Default"),
+                                            ("dlss", "DLSS"),
+                                            ("fsr", "FSR"),
+                                            ("fsr4", "FSR 4"),
+                                            ("xess", "XeFG"),
+                                            ("mvfg", "MVFG"),
+                                        ]
+                                    },
                                 );
                                 ui.end_row();
 
@@ -3635,71 +4868,9 @@ impl App {
                     });
                     });
 
-                    if cfg!(windows) && !self.is_neo() {
-                        ui.add_space(10.0);
-                        egui::Frame::NONE
-                            .fill(PANEL)
-                            .stroke(Stroke::new(1.0_f32, BORDER))
-                            .inner_margin(14)
-                            .corner_radius(8)
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("Optional Windows integrations").size(17.0).strong());
-                                ui.label(muted("Third-party DLLs are disabled by default. Enable this safety switch before selecting Streamline, OptiScaler, or MFG Unlocker."));
-                                ui.add_space(6.0);
-                                ui.add_enabled_ui(can_edit, |ui| {
-                                    ui.checkbox(&mut self.cfg.third_party_integrations, "Allow third-party integrations");
-                                });
-                                let integrations_allowed = self.cfg.third_party_integrations;
-                                ui.add_enabled_ui(can_edit && integrations_allowed, |ui| {
-                                    ui.checkbox(&mut self.cfg.streamline_enabled, "Enable NVIDIA Streamline");
-                                    ui.checkbox(&mut self.cfg.optiscaler_enabled, "Enable OptiScaler");
-                                    ui.checkbox(&mut self.cfg.mfg_enabled, "Enable MFG Unlocker");
-                                });
-                                if !integrations_allowed {
-                                    ui.label(RichText::new("Optional tools remain inactive until you explicitly enable them here.").color(WARN).size(12.5));
-                                }
-                                ui.horizontal_wrapped(|ui| {
-                                    let can_install = integration_root.is_some()
-                                        && self.running.is_none()
-                                        && self.job.is_none()
-                                        && self.integration_selection().any();
-                                    if ui
-                                        .add_enabled(can_install, egui::Button::new("Install / update selected tools"))
-                                        .clicked()
-                                    {
-                                        acts.push(Act::InstallIntegrations);
-                                    }
-                                    if self.job.as_ref().is_some_and(|job| job.tag == "optional integrations") {
-                                        ui.label(muted("Installing…"));
-                                        if button(ui, "Cancel").clicked() {
-                                            acts.push(Act::CancelInstall);
-                                        }
-                                    }
-                                });
-                                if integration_root.is_none() {
-                                    ui.label(RichText::new("Install and select a regular Windows LARP version first.").color(WARN));
-                                }
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(if streamline_ready {
-                                        RichText::new("Streamline ready").color(OK)
-                                    } else {
-                                        RichText::new("Streamline not installed").color(MUTED)
-                                    });
-                                    ui.label("•");
-                                    ui.label(if optiscaler_ready {
-                                        RichText::new("OptiScaler ready").color(OK)
-                                    } else {
-                                        RichText::new("OptiScaler not installed").color(MUTED)
-                                    });
-                                    ui.label("•");
-                                    ui.label(if mfg_ready {
-                                        RichText::new("MFG Unlocker ready").color(OK)
-                                    } else {
-                                        RichText::new("MFG Unlocker not installed").color(MUTED)
-                                    });
-                                });
-                                ui.label(RichText::new("OptiScaler and MFG Unlocker are third-party mods. Do not use them with online or anti-cheat games; test one change at a time.").color(WARN).size(12.5));
-                            });
+                    self.enforce_frame_generation_limit();
+                    if !self.game_settings_warning.is_empty() {
+                        ui.label(RichText::new(self.game_settings_warning.clone()).color(WARN));
                     }
 
                     ui.add_space(10.0);
@@ -3899,6 +5070,7 @@ impl eframe::App for App {
             Page::Play => self.page_play(ctx, &mut acts),
             Page::Versions => self.page_versions(ctx, &mut acts),
             Page::Saves => self.page_saves(ctx, &mut acts),
+            Page::Runtimes => self.page_runtimes_v2(ctx, &mut acts),
             Page::Settings => self.page_settings(ctx, &mut acts),
             Page::GameSettings => self.page_game_settings(ctx, &mut acts),
             Page::Logs => self.page_logs(ctx, &mut acts),

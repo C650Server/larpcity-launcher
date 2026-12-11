@@ -1,5 +1,24 @@
 # Changelog
 
+## 4.0.0 - 2026-12-11
+
+### Added
+
+- Platform-aware runtime availability: unsupported optional Windows DLL integrations are now
+  visibly disabled on Linux instead of offering an install action that cannot work.
+- Windows Streamline installation is available independently of GPU vendor; NVIDIA-only plugins
+  still remain hardware-specific.
+- Windows AMD FSR 4 / FidelityFX runtime copy now describes the Windows support path rather than
+  showing Linux-only Proton requirements.
+
+### Changed
+
+- Linux launch environments no longer apply a stale OptiScaler DXGI override from imported or old
+  configuration files.
+- Linux runtime installation now rejects OptiScaler, Streamline, and MFG Unlocker consistently;
+  native Proton/FSR/FSR4/MVFG paths remain available.
+- Updated the README and package metadata to 4.0.0.
+
 ## 3.1.0 - 2026-12-11
 
 ### Changed

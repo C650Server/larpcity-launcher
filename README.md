@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **3.1.0**
+Current release: **4.0.0**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -10,12 +10,25 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - GPU-aware Windows release selection for NVIDIA, AMD, and Intel hardware.
 - Native Windows launching without Proton.
 - Linux Proton discovery and setup support.
-- One-click optional Windows integration installer for NVIDIA Streamline, MFG Unlocker, and
-  OptiScaler/OptiFiner in Game settings.
+- Dedicated **Runtimes** tab for optional upscaling, frame-generation, Proton/Wine, and middleware
+  runtimes.
+- Platform-aware runtime installer: OptiScaler, NVIDIA Streamline, and MFG Unlocker are available
+  in the Windows LARP build; unsupported optional DLL integrations are visibly disabled on Linux.
+- Enable controls and original GitHub links for NVIDIA DLSS/DLSS-G, Intel XeSS/XeFG, AMD FSR 4 /
+  FidelityFX, DittoSR, DXVK, VKD3D-Proton, Proton, MangoHud, and vkBasalt.
+- FSR 4, XeSS/XeFG, FSR 3/FidelityFX, and Proton/VKD3D compatibility cards. These technologies
+  are game/driver/compatibility-layer features, so the launcher does not pretend that a standalone
+  DLL can install every feature.
 - Optional Windows integration installer for Streamline, OptiScaler, and MFG Unlocker from their
-  official GitHub releases, with digest verification, backups, and per-tool Game settings toggles.
+  official GitHub releases, with digest verification, backups, and per-runtime toggles. Streamline
+  itself can be installed on supported AMD and Intel systems; NVIDIA-only Streamline plugins still
+  require their corresponding NVIDIA hardware.
+- DLSS is selectable only when the launcher detects an NVIDIA GPU. FSR and Intel XeFG are limited
+  to 2× frame generation; choosing a higher multiplier is corrected with a yellow warning. DittoSR
+  is an upscaler only and is not offered as a frame-generation backend. DLSS and MVFG expose up to 6×.
 - User-provided MFG DLL installation into the selected Windows build.
 - Cross-platform save manager with ZIP import/export and numeric save-name preservation.
+- Save snapshots can be restored or sent to another installed version; the destination is backed up first.
 - Dedicated Game settings editor for Windows `options.ini` and Linux `~/.config/larp/linux.env`.
 - Common Game settings dropdowns for output resolution (including 2560×1080, 3440×1440, 3840×1600,
   and 5120×1440 ultrawide modes), frame rate, upscaling, frame generation,
@@ -24,8 +37,7 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - Configurable version storage: choose a folder such as `D:\\LARP` or `/mnt/games/LARP`; regular
   and Neo builds are kept in separate subfolders.
 - Blue UI theme with persistent settings, JSON import/export, and configurable log level.
-- Modern UI is the default; **Settings → Interface style** can switch to the compact Classic layout
-  used by older launcher versions.
+- Modern UI is the fixed launcher layout, with consistent spacing, cards, and status indicators.
 - Optional Windows-only LarpCity Neo mode for the experimental C++ builds, with a separate
   `LarpNeo` version store and launch commands.
 - In-launcher update checks and one-click updates for the launcher itself.
@@ -33,19 +45,31 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - Primary release checks use the original GitHub repositories and automatically fall back to
   `git.larpcity.xyz` when the primary server is unavailable.
 
-The launcher does not bundle third-party DLLs. On Windows, **Game settings → Optional Windows
-integrations** can download and install a selected tool only after you enable it and press
-**Install / update selected tools**. Downloads are taken from the official project repositories,
-and a SHA-256 digest is checked when GitHub supplies one. Existing files are moved to
+The launcher does not bundle third-party DLLs. Open **Runtimes** and enable the safety switch before
+selecting a runtime. On Windows, the tab can download and install Streamline, OptiScaler, or MFG
+Unlocker. On Linux, those Windows DLL integrations are grayed out because the current Linux LARP
+build uses native Proton/FSR paths instead. Every downloadable GitHub package must provide GitHub's
+SHA-256 asset digest or a matching `.sha256` sidecar; the launcher verifies the package before
+extraction. Existing files are moved to
 `<Larp build>/.larp-launcher-backup/` before replacement. The launcher writes only its managed
 integration block to `user.env`, preserving other user settings.
 
-The supported upstream release pages are [NVIDIA Streamline](https://github.com/NVIDIA-RTX/Streamline/releases),
-[OptiScaler](https://github.com/optiscaler/OptiScaler/releases), and
-[MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker/releases). OptiScaler and MFG Unlocker
+The supported upstream sources are [NVIDIA DLSS](https://github.com/NVIDIA/DLSS),
+[NVIDIA Streamline](https://github.com/NVIDIA-RTX/Streamline),
+[Intel XeSS](https://github.com/intel/xess),
+[DittoSR](https://github.com/Vancete/DittoSR),
+[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK),
+[OptiScaler](https://github.com/OptiScaler/OptiScaler),
+[DXVK](https://github.com/doitsujin/dxvk),
+[VKD3D-Proton](https://github.com/HansKristian-Work/vkd3d-proton),
+[Proton](https://github.com/ValveSoftware/Proton),
+[MangoHud](https://github.com/flightlessmango/MangoHud),
+[vkBasalt](https://github.com/DadSchoorse/vkBasalt), and
+[MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker). OptiScaler and MFG Unlocker
 are third-party modifications: do not use them with online or anti-cheat games, and test one
-integration at a time. The installer targets regular Windows LARP builds only; Neo and Linux are
-not modified by it.
+integration at a time. The Windows installer targets regular Windows LARP builds only; Neo is not
+modified by it. Linux keeps DXVK/VKD3D-Proton and the FSR/FSR4/MVFG paths managed by Proton and
+the game instead of installing these optional Windows DLL integrations.
 
 ## Launcher updates
 
@@ -137,14 +161,28 @@ rustup target add x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-## Windows frame generation
+## Runtimes
 
-Open **Game settings → Optional Windows integrations** for the guided installer. The installer
-places Streamline DLLs in `Larp\\bin\\streamline`,
-OptiScaler as `Larp\\bin\\dxgi.dll`, and MFG Unlocker as `Larp\\bin\\winmm.dll`. It enables
+Open **Runtimes** to enable the runtime entries that apply to the current platform. On Windows,
+the verified installer places Streamline DLLs in `Larp\\bin\\streamline`, OptiScaler as
+`Larp\\bin\\dxgi.dll`, and MFG Unlocker as `Larp\\bin\\winmm.dll`. It enables
 `LARP_FG_BACKEND=streamline` and/or `LARP_MFG_UNLOCKER=1` in the managed `user.env` block.
-The manual Settings flow can still copy a user-selected `MFGUnlocker.dll` or `winmm.dll` into
-the selected version's `Larp\\mfg` directory.
+The manual Windows flow can still copy a user-selected `MFGUnlocker.dll` or `winmm.dll` into the
+selected version's `Larp\\mfg` directory.
+
+On Linux, OptiScaler, Streamline, and MFG Unlocker are unavailable in the current LARP build.
+DXVK and VKD3D-Proton are kept as Proton-managed runtimes; the launcher does not overwrite the
+Steam compatibility tool. Enabling MangoHud sets `MANGOHUD=1`, and enabling vkBasalt
+sets `ENABLE_VKBASALT=1`; those layers must already be installed by the distribution or from their
+verified upstream release. FSR4 can be enabled when current Proton/VKD3D, Mesa, GPU, and game
+compatibility requirements are met. On Linux AMD systems, native DLSS is not available: the Game
+settings page hides that backend and converts old `LARP_UPSCALER=dlss` /
+`LARP_FRAME_GENERATOR=dlss` selections to AMD `fsr`.
+
+DLSS, XeSS, DittoSR, and FidelityFX entries are availability controls and source links. They only
+affect a game that already loads the corresponding interface or a middleware layer such as OptiScaler;
+the launcher never silently injects proprietary or game-specific DLLs. The Runtimes page uses a
+per-runtime checkbox and an Install action where a verified launcher package exists.
 
 ## License
 

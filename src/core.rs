@@ -299,6 +299,24 @@ pub struct Config {
     pub mfg_dll_path: String,
     pub streamline_enabled: bool,
     pub optiscaler_enabled: bool,
+    /// Enables Proton's FSR4 upgrade path on Linux.
+    pub fsr4_enabled: bool,
+    /// Enables the optional NVIDIA DLSS runtime entry in the Runtimes page.
+    pub dlss_enabled: bool,
+    /// Enables the optional Intel XeSS runtime entry in the Runtimes page.
+    pub xess_enabled: bool,
+    /// Enables the optional AMD FidelityFX runtime entry in the Runtimes page.
+    pub fidelityfx_enabled: bool,
+    /// Enables the optional DittoSR game integration entry in the Runtimes page.
+    pub dittosr_enabled: bool,
+    /// Uses the Proton-provided DXVK translation layer when available.
+    pub dxvk_enabled: bool,
+    /// Uses the Proton-provided VKD3D-Proton translation layer when available.
+    pub vkd3d_enabled: bool,
+    /// Enables MangoHud through the Linux launch environment.
+    pub mangohud_enabled: bool,
+    /// Enables vkBasalt through the Linux launch environment.
+    pub vkbasalt_enabled: bool,
     pub neo_enabled: bool,
     /// Optional parent folder for installed versions. Empty uses the default
     /// platform data folder; channel subfolders are added automatically.
@@ -306,7 +324,8 @@ pub struct Config {
     pub neo_repo: String,
     pub log_level: String,
     pub log_to_file: bool,
-    /// True uses the current modern UI; false keeps the compact classic UI.
+    /// Kept for config-file compatibility. The launcher now always uses the
+    /// modern UI and no longer exposes a style selector.
     pub modern_ui: bool,
     /// First-run setup has been acknowledged by the user.
     pub setup_completed: bool,
@@ -329,6 +348,15 @@ impl Default for Config {
             mfg_dll_path: String::new(),
             streamline_enabled: false,
             optiscaler_enabled: false,
+            fsr4_enabled: false,
+            dlss_enabled: false,
+            xess_enabled: false,
+            fidelityfx_enabled: false,
+            dittosr_enabled: false,
+            dxvk_enabled: true,
+            vkd3d_enabled: true,
+            mangohud_enabled: false,
+            vkbasalt_enabled: false,
             neo_enabled: false,
             versions_path: String::new(),
             neo_repo: DEFAULT_NEO_REPO.into(),
@@ -378,6 +406,11 @@ pub fn load_config() -> Config {
     if !matches!(cfg.log_level.as_str(), "quiet" | "info" | "debug") {
         cfg.log_level = "info".into();
     }
+    // The classic layout is no longer supported as a user-selectable mode.
+    // Keep the field so older config files still deserialize cleanly, but
+    // normalize it so imported or legacy configs cannot bring the old layout
+    // back.
+    cfg.modern_ui = true;
     if cfg!(windows) {
         cfg.proton_path.clear();
     } else {
@@ -1554,74 +1587,96 @@ fn download(
     progress: Progress,
     cancel: &AtomicBool,
 ) -> Result<(), InstallError> {
-    let expected = if asset.sha256.trim().is_empty() {
-        let url = asset.checksum_url.trim();
-        if url.is_empty() {
-            return Err(InstallError::Failed(format!(
-                "The release asset {} has no SHA-256 checksum. Installation was stopped for safety.",
-                asset.name
-            )));
-        }
-        let text = agent()
-            .get(url)
+    let result = (|| -> Result<(), InstallError> {
+        let expected = if asset.sha256.trim().is_empty() {
+            let url = asset.checksum_url.trim();
+            if url.is_empty() {
+                return Err(InstallError::Failed(format!(
+                    "The release asset {} has no SHA-256 checksum. Installation was stopped for safety.",
+                    asset.name
+                )));
+            }
+            let text = agent()
+                .get(url)
+                .call()
+                .map_err(|e| InstallError::Failed(http_error(e, "The release checksum")))?
+                .into_string()
+                .map_err(|e| {
+                    InstallError::Failed(format!("Could not read the release checksum: {e}"))
+                })?;
+            text.split_whitespace()
+                .map(|token| token.trim_matches(|c: char| !c.is_ascii_hexdigit()))
+                .find(|token| token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()))
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(|| {
+                    InstallError::Failed(
+                        "The release checksum file did not contain a SHA-256 digest.".into(),
+                    )
+                })?
+        } else {
+            asset.sha256.to_ascii_lowercase()
+        };
+        let resp = agent()
+            .get(&asset.url)
+            .set("Accept", "application/octet-stream")
             .call()
-            .map_err(|e| InstallError::Failed(http_error(e, "The release checksum")))?
-            .into_string()
             .map_err(|e| {
-                InstallError::Failed(format!("Could not read the release checksum: {e}"))
+                InstallError::Failed(match e {
+                    ureq::Error::Status(c, _) => format!("Download failed: HTTP {c}."),
+                    ureq::Error::Transport(t) => format!("Download failed: {t}."),
+                })
             })?;
-        text.split_whitespace()
-            .map(|token| token.trim_matches(|c: char| !c.is_ascii_hexdigit()))
-            .find(|token| token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()))
-            .map(str::to_ascii_lowercase)
-            .ok_or_else(|| {
-                InstallError::Failed(
-                    "The release checksum file did not contain a SHA-256 digest.".into(),
-                )
-            })?
-    } else {
-        asset.sha256.to_ascii_lowercase()
-    };
-    let resp = agent()
-        .get(&asset.url)
-        .set("Accept", "application/octet-stream")
-        .call()
-        .map_err(|e| {
-            InstallError::Failed(match e {
-                ureq::Error::Status(c, _) => format!("Download failed: HTTP {c}."),
-                ureq::Error::Transport(t) => format!("Download failed: {t}."),
-            })
-        })?;
-    let total = resp
-        .header("Content-Length")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(asset.size);
-    let mut reader = resp.into_reader();
-    let mut file = File::create(dest)?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    let mut done = 0u64;
-    loop {
-        check_cancel(cancel)?;
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| InstallError::Failed(format!("Download failed: {e}.")))?;
-        if n == 0 {
-            break;
+        let total = resp
+            .header("Content-Length")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(asset.size);
+        let mut reader = resp.into_reader();
+        let partial = dest.with_file_name(format!(
+            ".{}.part-{}",
+            dest.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download"),
+            std::process::id()
+        ));
+        let mut file = File::create(&partial)?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut done = 0u64;
+        loop {
+            check_cancel(cancel)?;
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| InstallError::Failed(format!("Download failed: {e}.")))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+            done += n as u64;
+            progress("Downloading", done, total);
         }
-        file.write_all(&buf[..n])?;
-        hasher.update(&buf[..n]);
-        done += n as u64;
-        progress("Downloading", done, total);
+        file.flush()?;
+        drop(file);
+        if total > 0 && done != total {
+            return Err("The download stopped early. Try again.".into());
+        }
+        if format!("{:x}", hasher.finalize()) != expected {
+            return Err("The downloaded file does not match GitHub's checksum. Try again.".into());
+        }
+        fs::rename(partial, dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let partial = dest.with_file_name(format!(
+            ".{}.part-{}",
+            dest.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download"),
+            std::process::id()
+        ));
+        let _ = fs::remove_file(partial);
     }
-    file.flush()?;
-    if total > 0 && done != total {
-        return Err("The download stopped early. Try again.".into());
-    }
-    if format!("{:x}", hasher.finalize()) != expected {
-        return Err("The downloaded file does not match GitHub's checksum. Try again.".into());
-    }
-    Ok(())
+    result
 }
 
 // ------------------------------------------------------------------ optional Windows integrations
@@ -1663,18 +1718,23 @@ fn latest_integration_asset(
     let release: serde_json::Value = response.into_json().map_err(|e| {
         InstallError::Failed(format!("Could not read the {description} metadata ({e})."))
     })?;
-    release["assets"]
+    let assets = release["assets"]
         .as_array()
-        .into_iter()
-        .flatten()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    assets
+        .iter()
         .filter_map(|asset| {
             let name = asset["name"].as_str()?.to_ascii_lowercase();
-            matches(&name).then(|| parse_asset(asset))
+            matches(&name).then(|| parse_asset_with_checksum(asset, sidecar_url(&name, assets)))
         })
-        .find(|asset| !asset.url.is_empty())
+        .find(|asset| {
+            !asset.url.is_empty()
+                && (!asset.sha256.trim().is_empty() || !asset.checksum_url.trim().is_empty())
+        })
         .ok_or_else(|| {
             InstallError::Failed(format!(
-                "The latest {description} release has no supported archive."
+                "The latest {description} release has no supported archive with a SHA-256 checksum."
             ))
         })
 }
@@ -1902,6 +1962,7 @@ fn install_streamline(
 fn install_optiscaler(
     archive: &Path,
     root: &Path,
+    target_dir: &Path,
     backup_root: &Path,
     cancel: &AtomicBool,
     progress: Progress,
@@ -1915,13 +1976,12 @@ fn install_optiscaler(
         let _ = fs::remove_dir_all(&extracted);
         fs::create_dir_all(&extracted)?;
         extract_optiscaler(archive, &extracted, cancel, progress)?;
-        let bin = root.join("bin");
-        fs::create_dir_all(&bin)?;
+        fs::create_dir_all(target_dir)?;
         let dll = find_named_file(&extracted, "OptiScaler.dll")
             .ok_or("The OptiScaler archive is missing OptiScaler.dll.")?;
         copy_file_replace(
             &dll,
-            &bin.join("dxgi.dll"),
+            &target_dir.join("dxgi.dll"),
             root,
             backup_root,
             progress,
@@ -1936,7 +1996,7 @@ fn install_optiscaler(
             if let Some(source) = find_named_file(&extracted, name) {
                 copy_file_replace(
                     &source,
-                    &bin.join(name),
+                    &target_dir.join(name),
                     root,
                     backup_root,
                     progress,
@@ -1946,7 +2006,7 @@ fn install_optiscaler(
         }
         // Keep the user's existing OptiScaler.ini; it contains tuning that
         // should survive an integration update.
-        let ini = bin.join("OptiScaler.ini");
+        let ini = target_dir.join("OptiScaler.ini");
         if !ini.is_file() {
             if let Some(source) = find_named_file(&extracted, "OptiScaler.ini") {
                 copy_file_replace(
@@ -1961,7 +2021,7 @@ fn install_optiscaler(
         }
         for name in ["D3D12_Optiscaler", "Licenses"] {
             if let Some(source) = find_named_dir(&extracted, name) {
-                let target = bin.join(name);
+                let target = target_dir.join(name);
                 backup_existing(&target, root, backup_root)?;
                 let mut done = 0;
                 let total = dir_size(&source);
@@ -1993,15 +2053,23 @@ fn install_mfg_unlocker(
 
 /// Installs selected integrations from the latest official GitHub release of
 /// each project. Existing files are moved to a timestamped backup folder
-/// before replacement. The caller should only expose this on Windows.
+/// before replacement. These optional DLL integrations are supported by the
+/// Windows LARP build; the current Linux build uses its native Proton/FSR
+/// paths and does not install them.
 pub fn install_integrations(
     root: &Path,
     selection: IntegrationSelection,
     progress: Progress,
     cancel: &AtomicBool,
+    windows: bool,
 ) -> Result<(), InstallError> {
     if !selection.any() {
         return Err("Select at least one integration first.".into());
+    }
+    if !windows && (selection.streamline || selection.mfg_unlocker || selection.optiscaler) {
+        return Err(
+            "Optional DLL runtime installation is available in the Windows LARP build only; Linux uses native Proton/FSR paths.".into(),
+        );
     }
     let temp = std::env::temp_dir().join(format!(
         "larp-launcher-integrations-{}-{}",
@@ -2044,16 +2112,30 @@ pub fn install_integrations(
             std::process::id()
         ));
         fs::create_dir_all(&backup_root)?;
+        let optiscaler_target = if windows {
+            root.join("bin")
+        } else {
+            root.to_path_buf()
+        };
         for (name, _asset, path) in &downloads {
             check_cancel(cancel)?;
             match *name {
                 "Streamline" => install_streamline(path, root, &backup_root, progress)?,
-                "OptiScaler" => install_optiscaler(path, root, &backup_root, cancel, progress)?,
+                "OptiScaler" => install_optiscaler(
+                    path,
+                    root,
+                    &optiscaler_target,
+                    &backup_root,
+                    cancel,
+                    progress,
+                )?,
                 "MFG Unlocker" => install_mfg_unlocker(path, root, &backup_root, progress)?,
                 _ => return Err(format!("Unknown integration: {name}.").into()),
             }
         }
-        sync_windows_integrations(root, selection)?;
+        if windows {
+            sync_windows_integrations(root, selection)?;
+        }
         Ok(())
     })();
     let _ = fs::remove_dir_all(&temp);
@@ -2594,6 +2676,20 @@ pub fn build_env(cfg: &Config) -> (Vec<(String, String)>, Vec<String>) {
     if cfg!(windows) && cfg.mfg_enabled {
         vars.push(("LARP_MFG_UNLOCKER".into(), "1".into()));
     }
+    if !cfg!(windows) && cfg.fsr4_enabled {
+        // FSR4 is selected through Proton even when OptiScaler is disabled.
+        // It is the supported AMD replacement for a native DLSS selection.
+        vars.push(("PROTON_FSR4_UPGRADE".into(), "1".into()));
+    }
+    // The current Linux LARP build does not support external OptiScaler DLL
+    // installation. Keep old imported config values inert rather than adding
+    // a misleading DXGI override to the launch environment.
+    if !cfg!(windows) && cfg.third_party_integrations && cfg.mangohud_enabled {
+        vars.push(("MANGOHUD".into(), "1".into()));
+    }
+    if !cfg!(windows) && cfg.third_party_integrations && cfg.vkbasalt_enabled {
+        vars.push(("ENABLE_VKBASALT".into(), "1".into()));
+    }
     if !cfg.proton_path.trim().is_empty() {
         let p = cfg.proton_path.trim();
         let p = if let Some(rest) = p.strip_prefix("~/") {
@@ -2911,6 +3007,37 @@ mod tests {
         assert!(!disabled.contains("LARP_FG_BACKEND"));
         assert!(!disabled.contains("LARP_MFG_UNLOCKER"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn runtime_checksum_sidecars_are_selected_and_linux_layers_are_opt_in() {
+        let assets = vec![
+            serde_json::json!({
+                "name": "runtime.zip",
+                "browser_download_url": "https://example.invalid/runtime.zip",
+                "size": 12
+            }),
+            serde_json::json!({
+                "name": "runtime.zip.sha256",
+                "browser_download_url": "https://example.invalid/runtime.zip.sha256"
+            }),
+        ];
+        let checksum = sidecar_url("runtime.zip", &assets).expect("sidecar");
+        assert_eq!(checksum, "https://example.invalid/runtime.zip.sha256");
+        let parsed = parse_asset_with_checksum(&assets[0], Some(checksum));
+        assert!(parsed.sha256.is_empty());
+        assert!(!parsed.checksum_url.is_empty());
+
+        if !cfg!(windows) {
+            let mut cfg = Config::default();
+            cfg.third_party_integrations = true;
+            cfg.mangohud_enabled = true;
+            cfg.vkbasalt_enabled = true;
+            let (env, errors) = build_env(&cfg);
+            assert!(errors.is_empty());
+            assert_eq!(env_get(&env, "MANGOHUD").as_deref(), Some("1"));
+            assert_eq!(env_get(&env, "ENABLE_VKBASALT").as_deref(), Some("1"));
+        }
     }
 
     #[test]
