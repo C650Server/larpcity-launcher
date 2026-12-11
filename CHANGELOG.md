@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.5.1 - 2026-12-11
+
+### Added
+
+- Linux Settings button to copy the current launcher to `~/.local/bin/larp-launcher`.
+- Yellow Play-page notice with one-click updating when a newer launcher release is available.
+
+### Changed
+
+- Regular and Neo release checks now use the original GitHub repositories as the primary source.
+- The matching `git.larpcity.xyz` repository is tried automatically if the primary source is unavailable.
+- GitHub repository URLs, including `/releases` links, are now handled correctly.
+
 ## 2.5.0 - 2026-12-10
 
 ### Added

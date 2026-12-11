@@ -57,7 +57,7 @@ enum PickTarget {
 }
 
 enum Msg {
-    Releases(String, Result<Vec<Release>, String>),
+    Releases(String, Result<(Vec<Release>, String), String>),
     LauncherCheck(Result<Option<LauncherUpdate>, String>),
     LauncherUpdated(Result<(), String>),
     InstallDone(String, Result<(), Option<String>>),
@@ -110,6 +110,7 @@ enum Act {
     SetNeo(bool),
     CheckLauncherUpdate,
     ApplyLauncherUpdate,
+    InstallLauncherToLocalBin,
 }
 
 struct InstallJob {
@@ -159,6 +160,7 @@ struct App {
     game_settings_status: String,
     launcher_update: Option<LauncherUpdate>,
     launcher_update_status: String,
+    launcher_install_status: String,
     launcher_checking: bool,
     launcher_updating: bool,
 }
@@ -356,6 +358,7 @@ impl App {
             game_settings_status: String::new(),
             launcher_update: None,
             launcher_update_status: "Checking for launcher updates…".into(),
+            launcher_install_status: String::new(),
             launcher_checking: false,
             launcher_updating: false,
         };
@@ -707,10 +710,22 @@ impl App {
         }
         self.fetching = true;
         let repo = self.active_repo();
-        self.rel_status = (format!("Checking {repo} for releases…"), false);
+        let neo = self.is_neo();
+        let sources = release_sources(&repo, neo);
+        self.rel_status = if sources.len() > 1 {
+            (
+                format!(
+                    "Checking {} first; backup source will be tried automatically if needed…",
+                    sources[0]
+                ),
+                false,
+            )
+        } else {
+            (format!("Checking {repo} for releases…"), false)
+        };
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let r = fetch_releases(&repo);
+            let r = fetch_releases_with_fallback(&repo, neo);
             let _ = tx.send(Msg::Releases(repo, r));
             ctx.request_repaint();
         });
@@ -852,11 +867,16 @@ impl App {
             Msg::Releases(repo, res) => {
                 self.fetching = false;
                 match res {
-                    Ok(rels) => {
+                    Ok((rels, source)) => {
                         let stable = rels.iter().filter(|r| !r.prerelease).count();
+                        let source_note = if source == repo {
+                            format!("from {repo}")
+                        } else {
+                            format!("from backup {source}")
+                        };
                         self.rel_status = (
                             format!(
-                                "{} {} builds in {repo} ({stable} stable, {} test). Up to date.",
+                                "{} {} builds {source_note} ({stable} stable, {} test). Up to date.",
                                 rels.len(),
                                 platform_label(),
                                 rels.len() - stable
@@ -1756,6 +1776,19 @@ impl App {
             Act::SetNeo(neo) => self.switch_channel(neo),
             Act::CheckLauncherUpdate => self.check_launcher_update(),
             Act::ApplyLauncherUpdate => self.start_launcher_update(),
+            Act::InstallLauncherToLocalBin => match install_launcher_to_local_bin() {
+                Ok(path) => {
+                    self.launcher_install_status = format!("Installed to {}.", path.display());
+                    self.log_line(&format!(
+                        "[launcher] Installed launcher to {}.\n",
+                        path.display()
+                    ));
+                }
+                Err(error) => {
+                    self.launcher_install_status = format!("Install failed: {error}");
+                    self.alert("Launcher install failed", error);
+                }
+            },
         }
     }
 
@@ -2011,6 +2044,44 @@ impl App {
         egui::CentralPanel::default()
             .frame(page_frame(18))
             .show(ctx, |ui| {
+                let update_notice = self
+                    .launcher_update
+                    .as_ref()
+                    .map(|update| (update.version.clone(), update.release_url.clone()));
+                let can_update = update_notice.is_some()
+                    && !self.launcher_checking
+                    && !self.launcher_updating
+                    && self.running.is_none()
+                    && self.job.is_none();
+                if let Some((version, release_url)) = update_notice {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(0x4a, 0x3d, 0x20))
+                        .stroke(Stroke::new(1.0_f32, WARN))
+                        .inner_margin(12)
+                        .corner_radius(4)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Launcher update {version} is available."
+                                    ))
+                                    .color(WARN)
+                                    .strong(),
+                                );
+                                if ui
+                                    .add_enabled(can_update, egui::Button::new("Update now"))
+                                    .clicked()
+                                {
+                                    acts.push(Act::ApplyLauncherUpdate);
+                                }
+                                if !release_url.is_empty() && button(ui, "Release notes").clicked()
+                                {
+                                    acts.push(Act::OpenUrl(release_url.clone()));
+                                }
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
                 let sel = self
                     .installed_by_tag(&self.cfg.selected_version)
                     .map(|i| i.meta.clone());
@@ -2365,6 +2436,23 @@ impl App {
                         if self.launcher_updating {
                             ui.label(muted("The launcher will restart automatically when the update is ready."));
                         }
+                        if cfg!(not(windows)) {
+                            if ui
+                                .add_enabled(
+                                    !self.launcher_updating,
+                                    egui::Button::new("Install launcher to ~/.local/bin"),
+                                )
+                                .clicked()
+                            {
+                                acts.push(Act::InstallLauncherToLocalBin);
+                            }
+                            if !self.launcher_install_status.is_empty() {
+                                ui.label(muted(self.launcher_install_status.clone()));
+                            }
+                            ui.label(muted("Copies the current Linux launcher to ~/.local/bin/larp-launcher."));
+                        } else {
+                            ui.label(muted("Installing to ~/.local/bin is available on Linux only."));
+                        }
                     });
                     ui.end_row();
 
@@ -2562,6 +2650,16 @@ impl App {
 
                     ui.label("Releases from");
                     ui.vertical(|ui| {
+                        let default_primary = if self.cfg.neo_enabled {
+                            DEFAULT_NEO_REPO
+                        } else {
+                            DEFAULT_REPO
+                        };
+                        let default_backup = if self.cfg.neo_enabled {
+                            BACKUP_NEO_REPO
+                        } else {
+                            BACKUP_REPO
+                        };
                         ui.horizontal(|ui| {
                             let repo = if self.cfg.neo_enabled { &mut self.cfg.neo_repo } else { &mut self.cfg.repo };
                             ui.add(egui::TextEdit::singleline(repo).desired_width(300.0));
@@ -2573,6 +2671,12 @@ impl App {
                                 }
                             }
                         });
+                        ui.label(muted(format!(
+                            "Default primary: {default_primary}"
+                        )));
+                        ui.label(muted(format!(
+                            "Default backup: {default_backup} (used automatically if primary is unavailable)."
+                        )));
                         ui.label(muted("Release repository URL for the active build channel. Press Refresh on Versions after changing it."));
                     });
                     ui.end_row();

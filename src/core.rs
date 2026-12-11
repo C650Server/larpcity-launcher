@@ -14,8 +14,14 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DEFAULT_REPO: &str = "https://git.larpcity.xyz/larpcity/larp";
-pub const DEFAULT_NEO_REPO: &str = "https://git.larpcity.xyz/larpcity/larpcity-neo";
+/// Primary regular LARP release source.
+pub const DEFAULT_REPO: &str = "https://github.com/larpcity/larp";
+/// Fallback regular LARP release source used when GitHub is unavailable.
+pub const BACKUP_REPO: &str = "https://git.larpcity.xyz/larpcity/larp";
+/// Primary LARP Neo release source.
+pub const DEFAULT_NEO_REPO: &str = "https://github.com/larpcity/larpcity-neo";
+/// Fallback LARP Neo release source used when GitHub is unavailable.
+pub const BACKUP_NEO_REPO: &str = "https://git.larpcity.xyz/larpcity/larpcity-neo";
 pub const LAUNCHER_REPO: &str = "C650Server/larpcity-launcher";
 pub const GAME_EXE_NAME: &str = "game_scarlett_master.exe";
 
@@ -338,24 +344,24 @@ pub fn load_config() -> Config {
     }
     if cfg.repo.trim().is_empty()
         || matches!(
-            cfg.repo.trim(),
+            cfg.repo.trim().trim_end_matches('/'),
             "larpcity/larp"
                 | "https://github.com/larpcity/larp"
                 | "https://github.com/larpcity/larp.git"
                 | "https://git.gtahub.st/gamingwithhomie69/larpcity"
-                | "https://git.gtahub.st/gamingwithhomie69/larpcity/"
+                | "https://git.larpcity.xyz/larpcity/larp"
         )
     {
         cfg.repo = DEFAULT_REPO.into();
     }
     if cfg.neo_repo.trim().is_empty()
         || matches!(
-            cfg.neo_repo.trim(),
+            cfg.neo_repo.trim().trim_end_matches('/'),
             "larpcity/larpcity-neo"
                 | "https://github.com/larpcity/larpcity-neo"
                 | "https://github.com/larpcity/larpcity-neo.git"
                 | "https://git.gtahub.st/gamingwithhomie69/larpcity-neo-full"
-                | "https://git.gtahub.st/gamingwithhomie69/larpcity-neo-full/"
+                | "https://git.larpcity.xyz/larpcity/larpcity-neo"
         )
     {
         cfg.neo_repo = DEFAULT_NEO_REPO.into();
@@ -676,24 +682,96 @@ fn http_error(e: ureq::Error, what: &str) -> String {
     }
 }
 
+/// Returns the release sources in priority order. The built-in sources use the
+/// original GitHub repositories first and the current release server second.
+/// A custom repository entered by the user is used on its own.
+pub fn release_sources(repo: &str, neo: bool) -> Vec<String> {
+    let primary = if neo { DEFAULT_NEO_REPO } else { DEFAULT_REPO };
+    let backup = if neo { BACKUP_NEO_REPO } else { BACKUP_REPO };
+    let configured = repo.trim().trim_end_matches('/');
+    let managed = configured.is_empty()
+        || if neo {
+            matches!(
+                configured,
+                "larpcity/larpcity-neo"
+                    | "https://github.com/larpcity/larpcity-neo"
+                    | "https://github.com/larpcity/larpcity-neo.git"
+                    | "https://git.gtahub.st/gamingwithhomie69/larpcity-neo-full"
+                    | "https://git.larpcity.xyz/larpcity/larpcity-neo"
+            )
+        } else {
+            matches!(
+                configured,
+                "larpcity/larp"
+                    | "https://github.com/larpcity/larp"
+                    | "https://github.com/larpcity/larp.git"
+                    | "https://git.gtahub.st/gamingwithhomie69/larpcity"
+                    | "https://git.larpcity.xyz/larpcity/larp"
+            )
+        };
+    if managed {
+        vec![primary.into(), backup.into()]
+    } else {
+        vec![configured.to_owned()]
+    }
+}
+
+/// Fetch releases from the primary source and automatically try the backup
+/// source when the primary is unreachable or returns an error.
+pub fn fetch_releases_with_fallback(
+    repo: &str,
+    neo: bool,
+) -> Result<(Vec<Release>, String), String> {
+    let sources = release_sources(repo, neo);
+    let mut errors = Vec::new();
+    for source in &sources {
+        match fetch_releases(source) {
+            Ok(releases) => return Ok((releases, source.clone())),
+            Err(error) => errors.push(format!("{source}: {error}")),
+        }
+    }
+    Err(format!(
+        "Could not load releases from the configured sources:\n{}",
+        errors.join("\n")
+    ))
+}
+
 pub fn fetch_releases(repo: &str) -> Result<Vec<Release>, String> {
     let repo = repo.trim().trim_end_matches('/');
     let (api_base, repo_path, html_base) = if let Some(rest) = repo.strip_prefix("https://") {
         let (host, path) = rest
             .split_once('/')
             .ok_or_else(|| format!("Invalid repository URL: {repo}"))?;
+        let path = path
+            .trim_matches('/')
+            .trim_end_matches("/releases")
+            .trim_end_matches(".git")
+            .trim_matches('/');
         if host.is_empty() || path.split('/').filter(|p| !p.is_empty()).count() != 2 {
             return Err(format!("Invalid repository URL: {repo}"));
         }
-        (
-            format!("https://{host}/api/v1"),
-            path.trim_matches('/').to_string(),
-            format!("https://{host}"),
-        )
+        if host.eq_ignore_ascii_case("github.com") {
+            (
+                "https://api.github.com".to_string(),
+                path.to_string(),
+                "https://github.com".to_string(),
+            )
+        } else {
+            (
+                format!("https://{host}/api/v1"),
+                path.to_string(),
+                format!("https://{host}"),
+            )
+        }
     } else if let Some(rest) = repo.strip_prefix("http://") {
         let (host, path) = rest
             .split_once('/')
             .ok_or_else(|| format!("Invalid repository URL: {repo}"))?;
+        let path = path
+            .trim_matches('/')
+            .trim_end_matches("/releases")
+            .trim_end_matches(".git")
+            .trim_matches('/');
         if host.is_empty() || path.split('/').filter(|p| !p.is_empty()).count() != 2 {
             return Err(format!("Invalid repository URL: {repo}"));
         }
@@ -778,6 +856,46 @@ pub struct LauncherUpdate {
     pub version: String,
     pub release_url: String,
     pub asset: Asset,
+}
+
+/// Installs the currently running Linux launcher into the user's local bin
+/// directory so it can be started as `larp-launcher` from the desktop or shell.
+pub fn install_launcher_to_local_bin() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        return Err("Installing the launcher to ~/.local/bin is only available on Linux.".into());
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let current =
+            std::env::current_exe().map_err(|e| format!("Could not locate the launcher: {e}"))?;
+        let bin_dir = home().join(".local").join("bin");
+        fs::create_dir_all(&bin_dir)
+            .map_err(|e| format!("Could not create {}: {e}", bin_dir.display()))?;
+        let destination = bin_dir.join("larp-launcher");
+        let temporary = bin_dir.join(format!(".larp-launcher-{}.tmp", std::process::id()));
+
+        fs::copy(&current, &temporary).map_err(|e| {
+            format!(
+                "Could not copy the launcher to {}: {e}",
+                temporary.display()
+            )
+        })?;
+        if let Err(error) = fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755)) {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("Could not make the launcher executable: {error}"));
+        }
+        if let Err(error) = fs::rename(&temporary, &destination) {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!(
+                "Could not install the launcher to {}: {error}",
+                destination.display()
+            ));
+        }
+        Ok(destination)
+    }
 }
 
 fn version_tuple(version: &str) -> Option<(u64, u64, u64)> {
@@ -2450,6 +2568,18 @@ mod tests {
 
     #[test]
     fn parse_helpers() {
+        assert_eq!(
+            release_sources(DEFAULT_REPO, false),
+            vec![DEFAULT_REPO.to_string(), BACKUP_REPO.to_string()]
+        );
+        assert_eq!(
+            release_sources(DEFAULT_NEO_REPO, true),
+            vec![DEFAULT_NEO_REPO.to_string(), BACKUP_NEO_REPO.to_string()]
+        );
+        assert_eq!(
+            release_sources("https://example.com/team/larp", false),
+            vec!["https://example.com/team/larp".to_string()]
+        );
         assert!(asset_is_windows("larp-v1.3.1-windows-nvidia-full.zip"));
         assert!(!asset_is_windows("larp-v1.3.1-linux-full.zip"));
         assert!(!asset_is_windows("larp-v1.3.1-linux-windows-full.zip"));

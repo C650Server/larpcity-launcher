@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **2.5.0**
+Current release: **2.5.1**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -26,6 +26,9 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - Optional Windows-only LarpCity Neo mode for the experimental C++ builds, with a separate
   `LarpNeo` version store and launch commands.
 - In-launcher update checks and one-click updates for the launcher itself.
+- Linux Settings button to copy the launcher to `~/.local/bin/larp-launcher`.
+- Primary release checks use the original GitHub repositories and automatically fall back to
+  `git.larpcity.xyz` when the primary server is unavailable.
 
 The launcher does not bundle third-party DLLs. On Windows, **Game settings → Optional Windows
 integrations** can download and install a selected tool only after you enable it and press
@@ -46,7 +49,10 @@ not modified by it.
 The launcher checks for updates automatically at startup. You can also open **Settings → Launcher
 updates** to check manually. When one is available, **Update** downloads the platform-specific archive from the public launcher repository,
 verifies its GitHub checksum when provided, replaces the running launcher after it exits, and
-restarts it automatically. No manual browser download is required.
+restarts it automatically. The Play page also shows a yellow update notice with one-click updating.
+On Linux, **Settings → Launcher updates → Install launcher to ~/.local/bin** copies the current
+binary to `~/.local/bin/larp-launcher` so it can be launched from the user's local application path.
+No manual browser download is required.
 
 ## Screenshots
 
@@ -59,7 +65,11 @@ restarts it automatically. No manual browser download is required.
 ## LarpCity Neo
 
 On Windows, enable **Settings → Build channel → Use LarpCity Neo** to switch the Versions
-page to the experimental C++ repository at `https://git.larpcity.xyz/larpcity/larpcity-neo`. Neo releases are installed
+page to the experimental C++ repository. Neo checks
+`https://github.com/larpcity/larpcity-neo` first and automatically falls back to
+`https://git.larpcity.xyz/larpcity/larpcity-neo`. Regular LARP checks
+`https://github.com/larpcity/larp` first and falls back to
+`https://git.larpcity.xyz/larpcity/larp`. Neo releases are installed
 separately from regular LarpCity versions and launch through their bundled `series-x.cmd` or
 `series-s.cmd` command. Neo is experimental, Windows-only, and should always be installed in
 its own `LarpNeo` folder; it does not replace a regular `Larp` install.
