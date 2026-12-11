@@ -1,5 +1,17 @@
 # Changelog
 
+## 4.1.0 - 2026-12-11
+
+### Added
+
+- Added **Versions → Add existing installation** for registering an existing LARP folder without
+  copying or modifying its files.
+- Existing installations can use `Larp/build.txt`, local Git metadata, a downloaded release tag,
+  or a custom version/name.
+- Imported installations are marked separately and can be removed from the launcher without
+  deleting the original LARP files.
+- Added platform validation and tests for existing Linux installations and build metadata parsing.
+
 ## 4.0.0 - 2026-12-11
 
 ### Added

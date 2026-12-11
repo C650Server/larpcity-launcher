@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **4.0.0**
+Current release: **4.1.0**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -36,6 +36,9 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - Release notes, logs, version management, update-over-copy installs, and checksum validation.
 - Configurable version storage: choose a folder such as `D:\\LARP` or `/mnt/games/LARP`; regular
   and Neo builds are kept in separate subfolders.
+- Add existing LARP installations from **Versions** without copying them; the launcher checks
+  `Larp/build.txt`, reads local Git tags when available, offers matching release metadata or a
+  custom label, and removes only its registration if the user later removes the entry.
 - Blue UI theme with persistent settings, JSON import/export, and configurable log level.
 - Modern UI is the fixed launcher layout, with consistent spacing, cards, and status indicators.
 - Optional Windows-only LarpCity Neo mode for the experimental C++ builds, with a separate
@@ -113,6 +116,16 @@ hide existing installations.
 On Windows the launcher data is stored in `%LOCALAPPDATA%\\larp-launcher` and configuration in
 `%APPDATA%\\larp-launcher`; older `.local\\share` and `.config` launcher folders are migrated
 automatically when possible.
+
+## Existing installations
+
+Open **Versions → Add existing installation** and choose either the installation folder itself or
+the parent folder containing `Larp/` (or `LarpNeo/`). The launcher validates the platform launcher
+files, reads `Larp/build.txt`, and checks local Git metadata when the folder is a checkout. The
+version dialog also lists downloaded release tags so an existing folder can use the release name,
+notes, date, and release page URL; **Custom version** is available for private or modified builds.
+Imported folders are registered through a small `version.json` marker in the launcher’s versions
+store. The original LARP folder is never copied, modified, or deleted by this feature.
 
 ## Save Manager
 

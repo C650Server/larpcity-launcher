@@ -55,6 +55,7 @@ enum PickTarget {
     ConfigImport,
     SavesImport,
     VersionsPath,
+    ExistingInstall,
 }
 
 enum Msg {
@@ -76,6 +77,7 @@ enum Dialog {
     Alert(String, String),
     ConfirmStop,
     ConfirmUninstall(String),
+    ImportExisting,
     SetupFirst,
     FirstRunSetup,
     ConfirmQuit(String),
@@ -136,6 +138,20 @@ enum RuntimeKind {
     Dlss,
 }
 
+#[derive(Clone)]
+struct ImportCandidate {
+    label: String,
+    tag: String,
+}
+
+struct ExistingImportDraft {
+    info: ExistingInstallationInfo,
+    candidates: Vec<ImportCandidate>,
+    selected: usize,
+    tag: String,
+    name: String,
+}
+
 struct InstallJob {
     tag: String,
     cancel: Arc<AtomicBool>,
@@ -190,6 +206,7 @@ struct App {
     launcher_updating: bool,
     repository_warning: String,
     release_source: String,
+    existing_import: Option<ExistingImportDraft>,
 }
 
 fn now_ms() -> u64 {
@@ -571,6 +588,7 @@ impl App {
             launcher_updating: false,
             repository_warning: String::new(),
             release_source: String::new(),
+            existing_import: None,
         };
         if let Ok(text) = std::fs::read_to_string(releases_cache()) {
             if let Ok(c) = serde_json::from_str::<ReleaseCache>(&text) {
@@ -1119,6 +1137,170 @@ impl App {
         self.dialog = Some(Dialog::Alert(title.into(), text.into()));
     }
 
+    fn prepare_existing_import(&mut self, selected_path: &str) {
+        let info = match inspect_existing_installation(PathBuf::from(selected_path).as_path()) {
+            Ok(info) => info,
+            Err(error) => {
+                self.alert("Cannot add installation", error);
+                return;
+            }
+        };
+        if info.neo != self.is_neo() {
+            let found = if info.neo { "Neo" } else { "regular" };
+            let active = if self.is_neo() { "Neo" } else { "regular" };
+            self.alert(
+                "Wrong channel",
+                format!(
+                    "This is a {found} LARP installation. Switch the launcher to the {found} channel before adding it; the current channel is {active}."
+                ),
+            );
+            return;
+        }
+
+        let mut candidates = Vec::new();
+        if let Some(tag) = &info.build_version {
+            candidates.push(ImportCandidate {
+                label: format!("Larp/build.txt — {tag}"),
+                tag: tag.clone(),
+            });
+        }
+        if let Some(tag) = &info.git_version {
+            if !candidates.iter().any(|candidate| candidate.tag == *tag) {
+                candidates.push(ImportCandidate {
+                    label: format!("Git metadata — {tag}"),
+                    tag: tag.clone(),
+                });
+            }
+        }
+        let detected_metadata = !candidates.is_empty();
+        let release_tags: Vec<(String, String)> = self
+            .releases
+            .iter()
+            .filter(|release| release.neo == info.neo)
+            .map(|release| {
+                (
+                    release.tag.clone(),
+                    format!("Release metadata — {}", release.tag),
+                )
+            })
+            .collect();
+        for (tag, label) in release_tags {
+            if !candidates.iter().any(|candidate| candidate.tag == tag) {
+                candidates.push(ImportCandidate { label, tag });
+            }
+        }
+        candidates.push(ImportCandidate {
+            label: "Custom version".into(),
+            tag: String::new(),
+        });
+        let selected = if detected_metadata {
+            0
+        } else {
+            candidates.len() - 1
+        };
+        let tag = candidates[selected].tag.clone();
+        let name = self
+            .release(&tag)
+            .map(|release| release.name.clone())
+            .unwrap_or_else(|| tag.clone());
+        self.existing_import = Some(ExistingImportDraft {
+            info,
+            candidates,
+            selected,
+            tag,
+            name,
+        });
+        self.dialog = Some(Dialog::ImportExisting);
+    }
+
+    fn import_existing_installation(&mut self) {
+        let Some(draft) = self.existing_import.as_ref() else {
+            return;
+        };
+        let info = draft.info.clone();
+        let tag = draft.tag.trim().to_string();
+        let name = if draft.name.trim().is_empty() {
+            tag.clone()
+        } else {
+            draft.name.trim().to_string()
+        };
+        if tag.is_empty() {
+            self.alert(
+                "Version is required",
+                "Enter a version or select the detected build/Git metadata.",
+            );
+            return;
+        }
+        if self.is_installed(&tag) {
+            self.alert(
+                "Version already registered",
+                format!(
+                    "{tag} is already in this channel. Enter a different custom label if this is another installation."
+                ),
+            );
+            return;
+        }
+
+        let release = self.release(&tag).cloned();
+        let versions_dir = versions_dir_for_setting(&self.cfg.versions_path, info.neo);
+        if let Err(error) = fs::create_dir_all(&versions_dir) {
+            self.alert("Cannot add installation", error.to_string());
+            return;
+        }
+        let marker_base = format!("imported-{}-{}", safe_dir_name(&tag), now_secs());
+        let mut marker_dir = versions_dir.join(marker_base);
+        let mut suffix = 2;
+        while marker_dir.exists() {
+            marker_dir = versions_dir.join(format!("imported-{}-{suffix}", safe_dir_name(&tag)));
+            suffix += 1;
+        }
+        if let Err(error) = fs::create_dir_all(&marker_dir) {
+            self.alert("Cannot add installation", error.to_string());
+            return;
+        }
+        let meta = VersionMeta {
+            tag: tag.clone(),
+            name,
+            prerelease: release.as_ref().map(|r| r.prerelease).unwrap_or(false),
+            published: release
+                .as_ref()
+                .map(|r| r.published.clone())
+                .filter(|value| !value.is_empty())
+                .or(info.git_date.clone())
+                .unwrap_or_default(),
+            body: release.as_ref().map(|r| r.body.clone()).unwrap_or_default(),
+            url: release.as_ref().map(|r| r.url.clone()).unwrap_or_default(),
+            root: if info.neo { "LarpNeo" } else { "Larp" }.into(),
+            copied_from: String::new(),
+            package: "User-managed installation".into(),
+            installed_at: now_secs(),
+            last_used: 0,
+            size: dir_size(&info.root_dir),
+            external_path: info.root_dir.to_string_lossy().into_owned(),
+        };
+        if let Err(error) = write_json(&marker_dir.join("version.json"), &meta) {
+            let _ = fs::remove_dir_all(&marker_dir);
+            self.alert("Cannot add installation", error.to_string());
+            return;
+        }
+        self.existing_import = None;
+        self.cfg.selected_version = tag.clone();
+        self.refresh_installed();
+        self.save();
+        self.log_line(&format!(
+            "[launcher] Registered existing {} installation {tag} from {}.\n",
+            if info.neo { "Neo" } else { "regular" },
+            info.root_dir.display()
+        ));
+        self.alert(
+            "Installation added",
+            format!(
+                "{tag} is now available in Versions and Play. The original files remain at {}.",
+                info.root_dir.display()
+            ),
+        );
+    }
+
     fn log_line(&mut self, text: &str) {
         self.log.push_str(text);
         if self.log.len() > 400_000 {
@@ -1320,6 +1502,7 @@ impl App {
                             self.cfg.versions_path = p;
                             self.refresh_installed();
                         }
+                        PickTarget::ExistingInstall => self.prepare_existing_import(&p),
                         PickTarget::ConfigImport => match fs::read_to_string(&p)
                             .ok()
                             .and_then(|s| serde_json::from_str::<Config>(&s).ok())
@@ -1384,6 +1567,11 @@ impl App {
                 versions_storage_root(&self.cfg.versions_path)
                     .to_string_lossy()
                     .into_owned(),
+            ),
+            PickTarget::ExistingInstall => (
+                true,
+                "Add existing LARP installation".to_string(),
+                self.configured_game_path(),
             ),
             PickTarget::ConfigImport => (
                 false,
@@ -2949,6 +3137,17 @@ impl App {
             }
             ui.add_space(6.0);
 
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Have a LARP folder already?" ).strong());
+                ui.label(muted("Register it here and choose its build metadata."));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if button(ui, "Add existing installation").clicked() {
+                        acts.push(Act::Browse(PickTarget::ExistingInstall));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
             card_frame(self.cfg.modern_ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("Install or update a version").size(17.0).strong());
@@ -3080,12 +3279,23 @@ impl App {
                     ui.label(muted("Choose a release above and press Install. Your saves and launcher settings stay separate from the version files."));
                 });
             }
-            let rows: Vec<(String, String, String, String, u64, u64, bool)> = self
+            let rows: Vec<(String, String, String, String, u64, u64, bool, bool, bool)> = self
                 .installed
                 .iter()
                 .map(|i| {
                     let name = self.release(&i.meta.tag).map(|r| r.name.clone()).unwrap_or_else(|| i.meta.name.clone());
-                    let from = if i.meta.copied_from.is_empty() { String::new() } else { format!("copied from {}", i.meta.copied_from) };
+                    let external = !i.meta.external_path.is_empty();
+                    let from = if external {
+                        format!("imported from {}", i.root_dir.display())
+                    } else if i.meta.copied_from.is_empty() {
+                        String::new()
+                    } else {
+                        format!("copied from {}", i.meta.copied_from)
+                    };
+                    let has_url = self
+                        .release(&i.meta.tag)
+                        .map(|release| !release.url.is_empty())
+                        .unwrap_or(!i.meta.url.is_empty());
                     (
                         i.meta.tag.clone(),
                         name,
@@ -3094,6 +3304,8 @@ impl App {
                         if i.meta.size == 0 { dir_size(&i.root_dir) } else { i.meta.size },
                         i.meta.last_used,
                         i.meta.prerelease,
+                        external,
+                        has_url,
                     )
                 })
                 .collect();
@@ -3104,7 +3316,7 @@ impl App {
                 .max_height(ui.available_height())
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                for (tag, name, date, from, size, last_used, is_test) in rows {
+                for (tag, name, date, from, size, last_used, is_test, external, has_url) in rows {
                     egui::Frame::NONE
                         .fill(PANEL)
                         .stroke(Stroke::new(1.0_f32, BORDER))
@@ -3114,7 +3326,9 @@ impl App {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&tag).strong().color(OK));
-                            if is_test {
+                            if external {
+                                badge(ui, "IMPORTED", WARN);
+                            } else if is_test {
                                 badge(ui, "TEST BUILD", WARN);
                             } else {
                                 badge(ui, "STABLE", OK);
@@ -3154,11 +3368,12 @@ impl App {
                             if button(ui, "Open folder").clicked() {
                                 acts.push(Act::OpenVersion(tag.clone()));
                             }
-                            if button(ui, "Release page").clicked() {
+                            if has_url && button(ui, "Release page").clicked() {
                                 acts.push(Act::ReleasePage(tag.clone()));
                             }
+                            let remove_label = if external { "Remove" } else { "Uninstall" };
                             if ui
-                                .add_enabled(!in_use, egui::Button::new("Uninstall"))
+                                .add_enabled(!in_use, egui::Button::new(remove_label))
                                 .clicked()
                             {
                                 acts.push(Act::Uninstall(tag.clone()));
@@ -4950,13 +5165,41 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         let Some(d) = self.dialog.take() else { return };
+        if matches!(&d, Dialog::ImportExisting) {
+            self.dialog_import_existing(ctx);
+            return;
+        }
         let (title, text, buttons): (String, String, Vec<(&str, Option<Color32>, u8)>) = match &d {
             Dialog::Alert(t, x) => (t.clone(), x.clone(), vec![("OK", None, 0)]),
             Dialog::ConfirmStop => ("Stop the game".into(), "Stop the game now? Progress since your last save is lost.".into(), vec![("Stop game", Some(RED), 1), ("Keep playing", None, 0)]),
             Dialog::ConfirmUninstall(t) => (
-                format!("Uninstall {t}"),
-                "Saves, settings and the Proton prefix are shared by all versions and stay where they are.".into(),
-                vec![("Uninstall", Some(RED), 1), ("Cancel", None, 0)],
+                if self
+                    .installed_by_tag(t)
+                    .map(|installed| !installed.meta.external_path.is_empty())
+                    .unwrap_or(false)
+                {
+                    format!("Remove {t} from launcher")
+                } else {
+                    format!("Uninstall {t}")
+                },
+                if self
+                    .installed_by_tag(t)
+                    .map(|installed| !installed.meta.external_path.is_empty())
+                    .unwrap_or(false)
+                {
+                    "Only the launcher registration will be removed. The original LARP files will be left untouched.".into()
+                } else {
+                    "Saves, settings and the Proton prefix are shared by all versions and stay where they are.".into()
+                },
+                if self
+                    .installed_by_tag(t)
+                    .map(|installed| !installed.meta.external_path.is_empty())
+                    .unwrap_or(false)
+                {
+                    vec![("Remove", Some(RED), 1), ("Cancel", None, 0)]
+                } else {
+                    vec![("Uninstall", Some(RED), 1), ("Cancel", None, 0)]
+                },
             ),
             Dialog::SetupFirst => (
                 "Proton setup has not been run".into(),
@@ -4977,6 +5220,7 @@ impl App {
                 ],
             ),
             Dialog::ConfirmQuit(x) => ("Quit launcher".into(), x.clone(), vec![("Quit", Some(RED), 1), ("Stay", None, 0)]),
+            Dialog::ImportExisting => unreachable!("import dialog is rendered separately"),
         };
         let mut choice: Option<u8> = None;
         let resp = egui::Modal::new(egui::Id::new("dialog")).show(ctx, |ui| {
@@ -5007,7 +5251,9 @@ impl App {
             (Some(1), Dialog::ConfirmStop) => self.stop_process(),
             (Some(1), Dialog::ConfirmUninstall(t)) => {
                 if let Some(i) = self.installed_by_tag(&t).cloned() {
+                    let external = !i.meta.external_path.is_empty();
                     match std::fs::remove_dir_all(&i.dir) {
+                        Ok(()) if external => self.log_line(&format!("[launcher] Removed imported installation {t}; original files were left untouched.\n")),
                         Ok(()) => self.log_line(&format!("[launcher] Uninstalled {t}.\n")),
                         Err(e) => self.alert("Uninstall failed", e.to_string()),
                     }
@@ -5032,6 +5278,104 @@ impl App {
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             _ => {}
+        }
+    }
+
+    fn dialog_import_existing(&mut self, ctx: &egui::Context) {
+        let Some(draft) = self.existing_import.as_ref() else {
+            return;
+        };
+        let accent = self.accent();
+        let root = draft.info.root_dir.display().to_string();
+        let candidate_labels: Vec<String> = draft
+            .candidates
+            .iter()
+            .map(|candidate| candidate.label.clone())
+            .collect();
+        let selected_before = draft.selected;
+        let current_tag = draft.tag.clone();
+        let matched_release = self
+            .release(&current_tag)
+            .map(|release| format!("Release metadata found: {}", release.name));
+        let mut submit = false;
+        let mut cancel = false;
+        let response = egui::Modal::new(egui::Id::new("import_existing_dialog")).show(ctx, |ui| {
+            ui.set_width(500.0);
+            ui.label(RichText::new("Add existing LARP installation").size(18.0).strong());
+            ui.add_space(4.0);
+            ui.label(muted("The launcher will register this folder in Versions without copying or modifying its files."));
+            ui.label(muted(root.clone()));
+            ui.add_space(8.0);
+
+            let Some(draft) = self.existing_import.as_mut() else {
+                return;
+            };
+            ui.label("Version source");
+            egui::ComboBox::from_id_salt("existing_install_version_source")
+                .width(460.0)
+                .selected_text(
+                    candidate_labels
+                        .get(draft.selected)
+                        .cloned()
+                        .unwrap_or_else(|| "Custom version".into()),
+                )
+                .show_ui(ui, |ui| {
+                    for (index, label) in candidate_labels.iter().enumerate() {
+                        ui.selectable_value(&mut draft.selected, index, label);
+                    }
+                });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Version/tag");
+                ui.add(egui::TextEdit::singleline(&mut draft.tag).desired_width(330.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Display name");
+                ui.add(egui::TextEdit::singleline(&mut draft.name).desired_width(330.0));
+            });
+            if let Some(text) = &matched_release {
+                ui.label(RichText::new(text).color(OK).size(12.5));
+            } else if !current_tag.is_empty() {
+                ui.label(muted("No matching downloaded release metadata; the version will be registered as custom."));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if color_button(ui, RichText::new("Add installation").strong(), accent, true, Vec2::ZERO).clicked() {
+                    submit = true;
+                }
+                if button(ui, "Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+        let selected_after = self
+            .existing_import
+            .as_ref()
+            .map(|draft| draft.selected)
+            .unwrap_or(selected_before);
+        if selected_after != selected_before {
+            let tag = self
+                .existing_import
+                .as_ref()
+                .and_then(|draft| draft.candidates.get(selected_after))
+                .map(|candidate| candidate.tag.clone())
+                .unwrap_or_default();
+            let name = self
+                .release(&tag)
+                .map(|release| release.name.clone())
+                .unwrap_or_else(|| tag.clone());
+            if let Some(draft) = self.existing_import.as_mut() {
+                draft.tag = tag;
+                draft.name = name;
+            }
+        }
+        if submit {
+            self.import_existing_installation();
+        } else if cancel || response.should_close() {
+            self.existing_import = None;
+        } else {
+            self.dialog = Some(Dialog::ImportExisting);
         }
     }
 }

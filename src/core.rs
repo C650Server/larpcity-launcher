@@ -1330,6 +1330,10 @@ pub struct VersionMeta {
     pub installed_at: u64,
     pub last_used: u64,
     pub size: u64,
+    /// Absolute path of a user-managed installation registered with the
+    /// launcher. Imported installations are never copied or removed by the
+    /// version manager; the marker directory is removed instead.
+    pub external_path: String,
 }
 
 #[derive(Clone)]
@@ -1343,6 +1347,127 @@ pub fn mark_version_used(installed: &Installed) -> io::Result<()> {
     let mut meta = installed.meta.clone();
     meta.last_used = now_secs();
     write_json(&installed.dir.join("version.json"), &meta)
+}
+
+#[derive(Clone, Debug)]
+pub struct ExistingInstallationInfo {
+    pub root_dir: PathBuf,
+    pub neo: bool,
+    pub build_version: Option<String>,
+    pub git_version: Option<String>,
+    pub git_date: Option<String>,
+}
+
+/// Extracts a useful version/tag from the common `build.txt` formats used by
+/// LARP builds. The file may contain a bare version, `version=...`, or a
+/// human-readable line with a version token.
+pub fn parse_build_version_text(text: &str) -> Option<String> {
+    fn clean_token(raw: &str) -> Option<String> {
+        let token = raw
+            .trim()
+            .trim_matches(|c: char| {
+                matches!(c, '"' | '\'' | '`' | '[' | ']' | '(' | ')' | ',' | ';')
+            })
+            .trim_end_matches(['.', ':']);
+        if token.is_empty() {
+            return None;
+        }
+        let version = token.strip_prefix('v').unwrap_or(token);
+        let first = version.chars().next()?;
+        if !first.is_ascii_digit() || !version.chars().any(|c| c == '.') {
+            return None;
+        }
+        Some(token.to_string())
+    }
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let value = line
+            .split_once('=')
+            .or_else(|| line.split_once(':'))
+            .map(|(_, value)| value.trim())
+            .unwrap_or(line);
+        for token in value.split_whitespace() {
+            if let Some(version) = clean_token(token) {
+                return Some(version);
+            }
+        }
+    }
+    None
+}
+
+fn git_value(root: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+fn existing_root_candidate(path: &Path) -> bool {
+    path.join("build.txt").is_file()
+        || path.join("bin").join("larp.exe").is_file()
+        || path.join("linux").join("run.sh").is_file()
+        || path.join("windows").join("run.bat").is_file()
+}
+
+/// Inspects a user-selected folder. The chooser accepts either the install
+/// parent (containing `Larp/` or `LarpNeo/`) or the root itself.
+pub fn inspect_existing_installation(selected: &Path) -> Result<ExistingInstallationInfo, String> {
+    let selected = fs::canonicalize(selected).unwrap_or_else(|_| selected.to_path_buf());
+    let mut candidates = Vec::new();
+    if existing_root_candidate(&selected) {
+        candidates.push(selected.clone());
+    }
+    candidates.push(selected.join("Larp"));
+    candidates.push(selected.join("LarpNeo"));
+
+    let root_dir = candidates
+        .into_iter()
+        .find(|root| {
+            let neo = root
+                .file_name()
+                .map(|name| name.to_string_lossy().eq_ignore_ascii_case("LarpNeo"))
+                .unwrap_or(false);
+            if cfg!(windows) {
+                root.join("bin").join("larp.exe").is_file()
+            } else {
+                !neo && root.join("linux").join("run.sh").is_file()
+            }
+        })
+        .ok_or_else(|| {
+            format!(
+                "The selected folder is not a valid {} LARP installation. Choose the folder containing Larp/build.txt or the platform launcher files.",
+                platform_label()
+            )
+        })?;
+
+    let neo = root_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().eq_ignore_ascii_case("LarpNeo"))
+        .unwrap_or(false);
+    let build_version = fs::read_to_string(root_dir.join("build.txt"))
+        .ok()
+        .and_then(|text| parse_build_version_text(&text));
+    let git_version = git_value(&root_dir, &["describe", "--tags", "--always"]);
+    let git_date = git_value(&root_dir, &["log", "-1", "--format=%cI"]);
+
+    Ok(ExistingInstallationInfo {
+        root_dir,
+        neo,
+        build_version,
+        git_version,
+        git_date,
+    })
 }
 
 #[cfg(test)]
@@ -1394,7 +1519,11 @@ pub fn installed_versions_for_path(neo: bool, storage_path: &str) -> Vec<Install
             if meta.root.is_empty() {
                 meta.root = if neo { "LarpNeo" } else { "Larp" }.into();
             }
-            let root_dir = dir.join(&meta.root);
+            let root_dir = if meta.external_path.trim().is_empty() {
+                dir.join(&meta.root)
+            } else {
+                PathBuf::from(meta.external_path.trim())
+            };
             let valid = if neo || cfg!(windows) {
                 cfg!(windows) && root_dir.join("bin").join("larp.exe").is_file()
             } else {
@@ -2438,6 +2567,7 @@ pub fn install_in(
             installed_at: now_secs(),
             last_used: 0,
             size: dir_size(&root),
+            external_path: String::new(),
         };
         write_json(&staging.join("version.json"), &meta)?;
         fs::rename(&staging, &final_dir)?;
@@ -2967,9 +3097,36 @@ mod tests {
         assert_eq!(errs.len(), 2);
         assert_eq!(safe_dir_name("v1.2.6-linux-rc.2"), "v1.2.6-linux-rc.2");
         assert_eq!(
+            parse_build_version_text("# LARP build\nversion = v1.3.1-linux-rc.4\n"),
+            Some("v1.3.1-linux-rc.4".into())
+        );
+        assert_eq!(
+            parse_build_version_text("LARP 1.4.0\n"),
+            Some("1.4.0".into())
+        );
+        assert_eq!(
             clean_notes("> [!WARNING]\n> - hi **x**"),
             "Warning:\n• hi x"
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn inspect_existing_linux_installation_reads_build_file() {
+        let root = std::env::temp_dir().join(format!(
+            "larp-existing-install-test-{}-{}",
+            now_secs(),
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("linux")).unwrap();
+        fs::write(root.join("linux/run.sh"), "#!/bin/sh\n").unwrap();
+        fs::write(root.join("build.txt"), "version=v9.8.7-custom\n").unwrap();
+        let info = inspect_existing_installation(&root).unwrap();
+        assert_eq!(info.root_dir, fs::canonicalize(&root).unwrap());
+        assert!(!info.neo);
+        assert_eq!(info.build_version.as_deref(), Some("v9.8.7-custom"));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
