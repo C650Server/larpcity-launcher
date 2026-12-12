@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **4.1.0**
+Current release: **4.1.1**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -82,7 +82,8 @@ verifies its GitHub checksum when provided, replaces the running launcher after 
 restarts it automatically. The Play page also shows a yellow update notice with one-click updating.
 On Linux, **Settings → Launcher updates → Install launcher to ~/.local/bin** copies the current
 binary to `~/.local/bin/larp-launcher` so it can be launched from the user's local application path.
-No manual browser download is required.
+The updater finds the platform launcher by filename anywhere inside the ZIP, including release
+packages where it is nested three folders deep. No manual browser download is required.
 
 ## Screenshots
 

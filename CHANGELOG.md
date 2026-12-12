@@ -1,5 +1,19 @@
 # Changelog
 
+## 4.1.1 - 2026-12-12
+
+### Fixed
+
+- Windows custom LARP installations no longer retain the `\\?\` extended-path prefix when
+  resolving scripts, game executables, and imported installation metadata.
+- Launcher self-updates now work with archives that place the platform executable inside nested
+  directories, including the three-folder layout used by this release.
+
+### Release
+
+- Published Linux and Windows archives with the launcher executable three folders deep to verify
+  nested self-update packages.
+
 ## 4.1.0 - 2026-12-11
 
 ### Added

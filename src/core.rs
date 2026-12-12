@@ -68,6 +68,7 @@ pub fn setup_script_name() -> &'static str {
 /// correct process-level quoting. Embedding quotes inside the `/C` argument
 /// makes `cmd.exe` receive literal `\"` characters.
 pub fn windows_script_command(script: &Path, args: &[String]) -> Vec<String> {
+    let script = normalize_windows_path(script.to_path_buf());
     let mut command = vec![
         std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()),
         "/D".into(),
@@ -78,6 +79,27 @@ pub fn windows_script_command(script: &Path, args: &[String]) -> Vec<String> {
     ];
     command.extend(args.iter().cloned());
     command
+}
+
+/// Removes the Windows verbatim path prefix returned by some versions of
+/// `canonicalize` (for example `\\?\F:\Larp\Larp`). Batch files and the LARP
+/// launcher expect ordinary DOS paths, so keep the prefix out of persisted
+/// metadata and process arguments.
+pub fn normalize_windows_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let value = path.to_string_lossy();
+        if let Some(rest) = value.strip_prefix("\\\\?\\UNC\\") {
+            return PathBuf::from(format!("\\\\{rest}"));
+        }
+        if let Some(rest) = value.strip_prefix("\\\\?\\") {
+            return PathBuf::from(rest);
+        }
+        if let Some(rest) = value.strip_prefix("\\?\\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 pub fn detect_gpu() -> GpuInfo {
@@ -1423,7 +1445,9 @@ fn existing_root_candidate(path: &Path) -> bool {
 /// Inspects a user-selected folder. The chooser accepts either the install
 /// parent (containing `Larp/` or `LarpNeo/`) or the root itself.
 pub fn inspect_existing_installation(selected: &Path) -> Result<ExistingInstallationInfo, String> {
-    let selected = fs::canonicalize(selected).unwrap_or_else(|_| selected.to_path_buf());
+    let selected = normalize_windows_path(
+        fs::canonicalize(selected).unwrap_or_else(|_| selected.to_path_buf()),
+    );
     let mut candidates = Vec::new();
     if existing_root_candidate(&selected) {
         candidates.push(selected.clone());
@@ -1522,7 +1546,7 @@ pub fn installed_versions_for_path(neo: bool, storage_path: &str) -> Vec<Install
             let root_dir = if meta.external_path.trim().is_empty() {
                 dir.join(&meta.root)
             } else {
-                PathBuf::from(meta.external_path.trim())
+                normalize_windows_path(PathBuf::from(meta.external_path.trim()))
             };
             let valid = if neo || cfg!(windows) {
                 cfg!(windows) && root_dir.join("bin").join("larp.exe").is_file()
@@ -2728,6 +2752,7 @@ pub fn resolve_game(path: &str) -> Option<PathBuf> {
     } else {
         PathBuf::from(t)
     };
+    let p = normalize_windows_path(p);
     if p.is_dir() {
         [p.join(GAME_EXE_NAME), p.join("game").join(GAME_EXE_NAME)]
             .into_iter()
