@@ -56,6 +56,7 @@ enum PickTarget {
     MfgFile,
     ConfigImport,
     SavesImport,
+    SavesImportTo,
     ModFile,
     VersionsPath,
     ExistingInstall,
@@ -116,6 +117,7 @@ enum Act {
     ExportConfig,
     ExportSaves,
     ImportSaves,
+    LoadSavesTo,
     CreateSaveSnapshot,
     RestoreSave(PathBuf),
     DeleteSaveSnapshot(PathBuf),
@@ -125,6 +127,7 @@ enum Act {
     },
     SelectSaveVersion(String),
     OpenSaves,
+    OpenSaveExports,
     ToggleMod(PathBuf),
     RemoveMod(PathBuf),
     OpenMods,
@@ -208,6 +211,7 @@ struct App {
     game_settings_saved_text: String,
     game_settings_status: String,
     game_settings_warning: String,
+    save_load_target: String,
     launcher_update: Option<LauncherUpdate>,
     launcher_update_status: String,
     launcher_install_status: String,
@@ -592,6 +596,7 @@ impl App {
             game_settings_saved_text: String::new(),
             game_settings_status: String::new(),
             game_settings_warning: String::new(),
+            save_load_target: String::new(),
             launcher_update: None,
             launcher_update_status: "Checking for launcher updates…".into(),
             launcher_install_status: String::new(),
@@ -1057,6 +1062,13 @@ impl App {
                 .first()
                 .map(|i| i.meta.tag.clone())
                 .unwrap_or_default();
+        }
+        if !self
+            .installed
+            .iter()
+            .any(|i| i.meta.tag == self.save_load_target)
+        {
+            self.save_load_target = self.cfg.selected_version.clone();
         }
         self.last_target.clear(); // recompute the suggested base
         self.start_installed_size_scan();
@@ -1800,6 +1812,10 @@ impl App {
                         PickTarget::SavesImport => {
                             self.import_saves_from(&PathBuf::from(p));
                         }
+                        PickTarget::SavesImportTo => {
+                            let target = self.save_load_target.clone();
+                            self.import_saves_to_version(&PathBuf::from(p), &target);
+                        }
                         PickTarget::ModFile => {
                             self.install_mod_from_path(&PathBuf::from(p));
                         }
@@ -1863,6 +1879,11 @@ impl App {
                     .join("saves")
                     .to_string_lossy()
                     .into_owned(),
+            ),
+            PickTarget::SavesImportTo => (
+                false,
+                "Load saves into selected version".to_string(),
+                self.save_exports_dir().to_string_lossy().into_owned(),
             ),
             PickTarget::ModFile => (
                 false,
@@ -2610,6 +2631,10 @@ impl App {
             .map(|i| saves_dir_for(&i.root_dir))
     }
 
+    fn save_exports_dir(&self) -> PathBuf {
+        data_home().join("larp-launcher").join("saves")
+    }
+
     fn create_save_snapshot(&mut self) {
         let Some(source) = self.selected_saves_dir() else {
             self.alert(
@@ -2646,9 +2671,8 @@ impl App {
             return;
         };
         let tag = safe_dir_name(&self.cfg.selected_version);
-        let archive = data_home()
-            .join("larp-launcher")
-            .join("saves")
+        let archive = self
+            .save_exports_dir()
             .join(format!("{tag}-{}.zip", now_secs()));
         match export_saves(&source, &archive) {
             Ok(count) => self.alert(
@@ -2660,18 +2684,24 @@ impl App {
     }
 
     fn import_saves_from(&mut self, archive: &PathBuf) {
-        let Some(destination) = self.selected_saves_dir() else {
+        let target = self.cfg.selected_version.clone();
+        self.import_saves_to_version(archive, &target);
+    }
+
+    fn import_saves_to_version(&mut self, archive: &PathBuf, target_tag: &str) {
+        let Some(destination_version) = self.installed_by_tag(target_tag).cloned() else {
             self.alert(
-                "No version selected",
-                "Install and select a version before importing saves.",
+                "Version not found",
+                format!("Install and select a target version before loading saves:\n{target_tag}"),
             );
             return;
         };
+        let destination = saves_dir_for(&destination_version.root_dir);
         if destination.is_dir() {
             let backup = snapshot_saves(
                 &destination,
                 if self.is_neo() { "neo" } else { "regular" },
-                &self.cfg.selected_version,
+                target_tag,
                 "before-import",
             );
             if let Err(error) = backup {
@@ -2685,15 +2715,19 @@ impl App {
         match import_saves(archive, &destination) {
             Ok(count) => {
                 self.alert(
-                    "Saves imported",
-                    format!("Imported {count} file(s) into:\n{}", destination.display()),
+                    "Saves loaded",
+                    format!(
+                        "Loaded {count} file(s) into {target_tag}:\n{}\n\nA backup of the previous saves was created first.",
+                        destination.display()
+                    ),
                 );
                 self.log_line(&format!(
-                    "[launcher] Imported saves from {}.\n",
-                    archive.display()
+                    "[launcher] Loaded saves from {} into {}.\n",
+                    archive.display(),
+                    target_tag
                 ));
             }
-            Err(e) => self.alert("Save import failed", e),
+            Err(e) => self.alert("Save load failed", e),
         }
     }
 
@@ -2870,6 +2904,7 @@ impl App {
             }
             Act::ExportSaves => self.export_saves_now(),
             Act::ImportSaves => self.browse(PickTarget::SavesImport),
+            Act::LoadSavesTo => self.browse(PickTarget::SavesImportTo),
             Act::CreateSaveSnapshot => self.create_save_snapshot(),
             Act::RestoreSave(path) => self.restore_save_snapshot(&path),
             Act::DeleteSaveSnapshot(path) => match fs::remove_file(&path) {
@@ -2892,6 +2927,7 @@ impl App {
                     self.open_dir(path);
                 }
             }
+            Act::OpenSaveExports => self.open_dir(self.save_exports_dir()),
             Act::ToggleMod(path) => self.toggle_mod(&path),
             Act::RemoveMod(path) => self.remove_mod(&path),
             Act::OpenMods => self.open_mods_folder(),
@@ -3756,6 +3792,39 @@ impl App {
                     return;
                 }
 
+                card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                    ui.label(RichText::new("Global save manager").size(17.0).strong());
+                    ui.label(muted(
+                        "Load an exported save archive into any installed version. A backup is created before the existing saves are changed.",
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Load to:");
+                        egui::ComboBox::from_id_salt("global_save_load_target")
+                            .width(220.0)
+                            .selected_text(if self.save_load_target.is_empty() {
+                                "Choose a version"
+                            } else {
+                                self.save_load_target.as_str()
+                            })
+                            .show_ui(ui, |ui| {
+                                for tag in &installed_tags {
+                                    ui.selectable_value(
+                                        &mut self.save_load_target,
+                                        tag.clone(),
+                                        tag,
+                                    );
+                                }
+                            });
+                        if button(ui, "Load save archive…").clicked() {
+                            acts.push(Act::LoadSavesTo);
+                        }
+                    });
+                    ui.label(muted(
+                        "Save archives use the same LARP save format, so they can be moved between compatible versions.",
+                    ));
+                });
+                ui.add_space(12.0);
+
                 if let Some(current) = self.installed_by_tag(&selected) {
                     card_frame(self.cfg.modern_ui).show(ui, |ui| {
                         ui.label(RichText::new("Save tools").size(17.0).strong());
@@ -3776,6 +3845,9 @@ impl App {
                             }
                             if button(ui, "Open save folder").clicked() {
                                 acts.push(Act::OpenSaves);
+                            }
+                            if button(ui, "Open exports folder").clicked() {
+                                acts.push(Act::OpenSaveExports);
                             }
                         });
                         ui.label(muted(
@@ -3843,11 +3915,7 @@ impl App {
                                     });
 
                                     for snapshot in snapshots {
-                                        let label = snapshot
-                                            .path
-                                            .file_stem()
-                                            .map(|name| name.to_string_lossy().into_owned())
-                                            .unwrap_or_else(|| "snapshot".into());
+                                        let label = format!("Save — {}", fmt_timestamp(snapshot.created));
                                         egui::Frame::NONE
                                             .fill(PANEL2)
                                             .stroke(Stroke::new(1.0_f32, BORDER))
@@ -3865,7 +3933,7 @@ impl App {
                                                     fmt_size(snapshot.size)
                                                 )));
                                                 ui.horizontal_wrapped(|ui| {
-                                                    if button(ui, "Restore previous save").clicked() {
+                                                    if button(ui, "Restore save").clicked() {
                                                         if !is_selected {
                                                             acts.push(Act::SelectSaveVersion(tag.clone()));
                                                         }

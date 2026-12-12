@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **4.2.0**
+Current release: **4.2.1**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -31,7 +31,8 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
   to 2× frame generation; choosing a higher multiplier is corrected with a yellow warning. DittoSR
   is an upscaler only and is not offered as a frame-generation backend. DLSS and MVFG expose up to 6×.
 - User-provided MFG DLL installation into the selected Windows build.
-- Cross-platform save manager with ZIP import/export and numeric save-name preservation.
+- Cross-platform save manager with ZIP import/export, date/time-named snapshots, and numeric
+  save-name preservation.
 - Save snapshots can be restored or sent to another installed version; the destination is backed up first.
 - Dedicated Game settings editor for Windows `options.ini` and Linux `~/.config/larp/linux.env`.
 - Common Game settings dropdowns for output resolution (including 2560×1080, 3440×1440, 3840×1600,
@@ -136,9 +137,9 @@ store. The original LARP folder is never copied, modified, or deleted by this fe
 
 Open **Saves** in the sidebar to manage saves separately from launcher settings. Each installed
 version is shown as a version card, with its snapshots displayed as nested cards showing the
-snapshot date, size, and restore/delete actions. The selected version also provides **Export
-saves**, **Import saves…**, and **Open save folder**. Imports and restores create an automatic
-backup first. Save archives are ZIP files stored in the launcher data folder. The game save
+snapshot date and time, size, and **Restore save**/**Delete snapshot** actions. The selected
+version also provides **Export saves**, **Import saves…**, **Open save folder**, and **Open
+exports folder**. Imports and restores create an automatic backup first. Save archives are ZIP files stored in the launcher data folder. The game save
 directory is `<Larp directory>/data/7952987A/saves` on Windows. On Linux it uses
 `LARP_HOME/data/7952987A/saves` from `~/.config/larp/linux.env`; when that configuration is
 disabled or missing, it defaults to `~/.local/share/larp/data/7952987A/saves/`. Importing

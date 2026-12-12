@@ -618,6 +618,19 @@ pub fn save_snapshots_dir(channel: &str, version: &str) -> PathBuf {
         .join(safe_dir_name(version))
 }
 
+fn snapshot_timestamp_name(secs: u64) -> String {
+    if secs == 0 {
+        return "unknown-time".into();
+    }
+    let timestamp = fmt_timestamp(secs);
+    format!(
+        "{}_{}-{:02}",
+        &timestamp[0..10],
+        timestamp[11..16].replace(':', "-"),
+        secs % 60
+    )
+}
+
 /// Store a complete, dated save snapshot. This is used automatically before
 /// imports/restores and can also be started manually from the Save Manager.
 pub fn snapshot_saves(
@@ -632,7 +645,17 @@ pub fn snapshot_saves(
     let created = now_secs();
     let dir = save_snapshots_dir(channel, version);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("{}-{}.zip", safe_dir_name(label), created));
+    let base = format!(
+        "{}-{}",
+        safe_dir_name(label),
+        snapshot_timestamp_name(created)
+    );
+    let mut path = dir.join(format!("{base}.zip"));
+    let mut duplicate = 2;
+    while path.exists() {
+        path = dir.join(format!("{base}-{duplicate}.zip"));
+        duplicate += 1;
+    }
     let files = export_saves(source, &path).map_err(|e| e.to_string())?;
     let size = path.metadata().map(|m| m.len()).unwrap_or(0);
     Ok(SaveSnapshot {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.2.1 - 2026-12-12
+
+### Changed
+
+- Snapshot actions now use the clearer **Restore save** label.
+- New automatic and manual snapshots use readable date/time filenames instead of Unix timestamp
+  numbers, while existing snapshots remain available and display their creation date/time.
+
 ## 4.2.0 - 2026-12-12
 
 ### Changed
