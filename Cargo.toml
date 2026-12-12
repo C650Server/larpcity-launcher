@@ -1,6 +1,6 @@
 [package]
 name = "larp-launcher"
-version = "4.1.1"
+version = "4.1.2"
 edition = "2021"
 description = "Install, manage and play larp (LarpCity) versions on Linux and Windows"
 license = "GPL-3.0-or-later"

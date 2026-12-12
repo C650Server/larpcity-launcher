@@ -1,5 +1,15 @@
 # Changelog
 
+## 4.1.2 - 2026-12-12
+
+### Fixed
+
+- DittoSR can now be downloaded and installed or updated from the Runtimes page on Windows and
+  Linux Proton builds.
+- Linux no longer reports that there are no installable third-party DLL runtimes when DittoSR is
+  selected. The verified DittoSR files are placed in the selected LARP build's `bin/dittosr`
+  folder and passed to LARP through `LARP_DITTOSR_PATH` at launch.
+
 ## 4.1.1 - 2026-12-12
 
 ### Fixed

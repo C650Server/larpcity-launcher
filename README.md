@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **4.1.1**
+Current release: **4.1.2**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -12,17 +12,18 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - Linux Proton discovery and setup support.
 - Dedicated **Runtimes** tab for optional upscaling, frame-generation, Proton/Wine, and middleware
   runtimes.
-- Platform-aware runtime installer: OptiScaler, NVIDIA Streamline, and MFG Unlocker are available
-  in the Windows LARP build; unsupported optional DLL integrations are visibly disabled on Linux.
+- Platform-aware runtime installer: DittoSR is available for Windows and Linux Proton builds;
+  OptiScaler, NVIDIA Streamline, and MFG Unlocker remain Windows-only and are visibly disabled on Linux.
 - Enable controls and original GitHub links for NVIDIA DLSS/DLSS-G, Intel XeSS/XeFG, AMD FSR 4 /
   FidelityFX, DittoSR, DXVK, VKD3D-Proton, Proton, MangoHud, and vkBasalt.
 - FSR 4, XeSS/XeFG, FSR 3/FidelityFX, and Proton/VKD3D compatibility cards. These technologies
   are game/driver/compatibility-layer features, so the launcher does not pretend that a standalone
   DLL can install every feature.
-- Optional Windows integration installer for Streamline, OptiScaler, and MFG Unlocker from their
-  official GitHub releases, with digest verification, backups, and per-runtime toggles. Streamline
-  itself can be installed on supported AMD and Intel systems; NVIDIA-only Streamline plugins still
-  require their corresponding NVIDIA hardware.
+- Verified runtime installer for DittoSR, Streamline, OptiScaler, and MFG Unlocker from their
+  official GitHub releases, with digest verification, backups, and per-runtime toggles. DittoSR
+  installs into the selected LARP build's `bin/dittosr` folder on Windows or Linux Proton.
+  Streamline itself can be installed on supported AMD and Intel systems; NVIDIA-only Streamline
+  plugins still require their corresponding NVIDIA hardware.
 - DLSS is selectable only when the launcher detects an NVIDIA GPU. FSR and Intel XeFG are limited
   to 2× frame generation; choosing a higher multiplier is corrected with a yellow warning. DittoSR
   is an upscaler only and is not offered as a frame-generation backend. DLSS and MVFG expose up to 6×.
@@ -49,9 +50,9 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
   `git.larpcity.xyz` when the primary server is unavailable.
 
 The launcher does not bundle third-party DLLs. Open **Runtimes** and enable the safety switch before
-selecting a runtime. On Windows, the tab can download and install Streamline, OptiScaler, or MFG
-Unlocker. On Linux, those Windows DLL integrations are grayed out because the current Linux LARP
-build uses native Proton/FSR paths instead. Every downloadable GitHub package must provide GitHub's
+selecting a runtime. DittoSR can be downloaded and installed into the selected LARP build on both
+Windows and Linux Proton. On Linux, Streamline, OptiScaler, and MFG Unlocker remain grayed out
+because they are Windows-only integrations. Every downloadable GitHub package must provide GitHub's
 SHA-256 asset digest or a matching `.sha256` sidecar; the launcher verifies the package before
 extraction. Existing files are moved to
 `<Larp build>/.larp-launcher-backup/` before replacement. The launcher writes only its managed
@@ -193,10 +194,11 @@ compatibility requirements are met. On Linux AMD systems, native DLSS is not ava
 settings page hides that backend and converts old `LARP_UPSCALER=dlss` /
 `LARP_FRAME_GENERATOR=dlss` selections to AMD `fsr`.
 
-DLSS, XeSS, DittoSR, and FidelityFX entries are availability controls and source links. They only
-affect a game that already loads the corresponding interface or a middleware layer such as OptiScaler;
-the launcher never silently injects proprietary or game-specific DLLs. The Runtimes page uses a
-per-runtime checkbox and an Install action where a verified launcher package exists.
+DLSS, XeSS, and FidelityFX entries are availability controls and source links. DittoSR is the
+exception: its verified upstream package can be installed into `bin/dittosr`, and Linux launches
+pass the selected folder through `LARP_DITTOSR_PATH`. The launcher never silently injects
+proprietary or game-specific DLLs. The Runtimes page uses a per-runtime checkbox and an Install /
+update selected action where a verified package exists.
 
 ## License
 

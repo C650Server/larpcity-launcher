@@ -1655,6 +1655,7 @@ impl App {
             streamline: windows && self.cfg.streamline_enabled,
             optiscaler: windows && self.cfg.optiscaler_enabled,
             mfg_unlocker: windows && self.cfg.mfg_enabled,
+            dittosr: self.cfg.dittosr_enabled,
         }
     }
 
@@ -1724,10 +1725,7 @@ impl App {
             RuntimeKind::DittoSr => {
                 self.cfg.third_party_integrations = true;
                 self.cfg.dittosr_enabled = true;
-                self.alert(
-                    "DittoSR enabled",
-                    "DittoSR is a game-provided integration. The launcher enabled its runtime setting, but does not download or redistribute the game DLL.",
-                );
+                self.start_integration_install();
             }
             RuntimeKind::Dlss => {
                 self.alert(
@@ -1763,17 +1761,17 @@ impl App {
             self.alert(
                 "Select an integration",
                 if windows {
-                    "Enable Streamline, OptiScaler, or MFG Unlocker first."
+                    "Enable Streamline, OptiScaler, MFG Unlocker, or DittoSR first."
                 } else {
-                    "There are no installable third-party DLL runtimes for the current Linux LARP build."
+                    "Enable DittoSR first. It is the installable third-party DLL runtime for Linux Proton."
                 },
             );
             return;
         }
-        if !windows && (selection.streamline || selection.mfg_unlocker) {
+        if !windows && (selection.streamline || selection.mfg_unlocker || selection.optiscaler) {
             self.alert(
                 "Linux runtime limit",
-                "Streamline, MFG Unlocker, and OptiScaler are unavailable in the current Linux LARP build.",
+                "Streamline, MFG Unlocker, and OptiScaler are unavailable in the current Linux LARP build. DittoSR can be installed for Linux Proton.",
             );
             return;
         }
@@ -1782,6 +1780,15 @@ impl App {
                 self.alert(
                     "No version selected",
                     "Install and select a regular Windows LARP version first.",
+                );
+                return;
+            };
+            inst.root_dir
+        } else if selection.dittosr {
+            let Some(inst) = self.installed_by_tag(&self.cfg.selected_version).cloned() else {
+                self.alert(
+                    "No version selected",
+                    "Install and select a Linux LARP version first so DittoSR can be placed in its bin/dittosr folder.",
                 );
                 return;
             };
@@ -1929,11 +1936,25 @@ impl App {
         if !self.repair_amd_linux_game_settings() {
             return None;
         }
-        let (env, errors) = build_env(&self.cfg);
+        let (mut env, errors) = build_env(&self.cfg);
         if !errors.is_empty() {
             self.page = Page::Settings;
             self.alert("Fix the environment settings", errors.join("\n"));
             return None;
+        }
+        if !cfg!(windows) && self.cfg.third_party_integrations && self.cfg.dittosr_enabled {
+            // Linux runs the package script from Larp/linux, while DittoSR is
+            // installed beside larp.exe in Larp/bin/dittosr. Use an absolute
+            // path so Proton does not depend on the script's working folder.
+            env.retain(|(key, _)| key != "LARP_DITTOSR_PATH");
+            env.push((
+                "LARP_DITTOSR_PATH".into(),
+                inst.root_dir
+                    .join("bin")
+                    .join("dittosr")
+                    .to_string_lossy()
+                    .into_owned(),
+            ));
         }
         if cfg!(windows) {
             return Some((inst, env));
@@ -3963,8 +3984,8 @@ impl App {
                     .map(|installed| installed.root_dir.clone())
             }
         } else {
-            resolve_game(&self.configured_game_path())
-                .and_then(|game| game.parent().map(PathBuf::from))
+            self.installed_by_tag(&self.cfg.selected_version)
+                .map(|installed| installed.root_dir.clone())
         };
         let target_text = target_root
             .as_ref()
@@ -3973,7 +3994,7 @@ impl App {
                 if is_windows {
                     "Install and select a regular Windows LARP version".into()
                 } else {
-                    "Choose the Windows game executable in Settings".into()
+                    "Install and select a Linux LARP version".into()
                 }
             });
         let optiscaler_ready = optiscaler_supported
@@ -4002,14 +4023,20 @@ impl App {
                     || root.join("mfg").join("MFGUnlocker.dll").is_file()
                     || root.join("mfg").join("winmm.dll").is_file()
             });
+        let dittosr_ready = target_root.as_ref().is_some_and(|root| {
+            root.join("bin")
+                .join("dittosr")
+                .join("amd_fidelityfx_dx12.dll")
+                .is_file()
+        });
         let integrations_allowed = self.cfg.third_party_integrations;
         let idle = self.running.is_none() && self.job.is_none();
         let can_install_runtime =
             is_windows && idle && target_root.is_some() && integrations_allowed && !neo;
+        let can_install_dittosr = idle && target_root.is_some() && integrations_allowed && !neo;
         let can_install_system_runtime = idle && !neo;
         let dlss_enabled = self.cfg.dlss_enabled;
         let xess_enabled = self.cfg.xess_enabled;
-        let dittosr_enabled = self.cfg.dittosr_enabled;
         let fidelityfx_enabled = self.cfg.fidelityfx_enabled;
         let dxvk_enabled = self.cfg.dxvk_enabled;
         let vkd3d_enabled = self.cfg.vkd3d_enabled;
@@ -4136,15 +4163,15 @@ impl App {
                         runtime_row(
                             ui,
                             "DittoSR",
-                            if dittosr_enabled { "ENABLED" } else { "GAME INTEGRATED" },
-                            if dittosr_enabled { OK } else { MUTED },
-                            "DittoSR upscaling option exposed by LARP's game settings.",
-                            "The launcher enables the setting but does not redistribute a game-owned DittoSR DLL.",
+                            if dittosr_ready { "INSTALLED" } else { "INSTALLABLE" },
+                            if dittosr_ready { OK } else { self.accent() },
+                            "DittoSR upscaling and frame-generation runtime for Windows and Proton.",
+                            "Downloads the verified upstream package into the selected LARP build's bin/dittosr folder. Choose DittoSR in Game settings afterward.",
                             "https://github.com/Vancete/DittoSR",
                             Some(&mut self.cfg.dittosr_enabled),
-                            integrations_allowed,
+                            integrations_allowed && !neo,
                             Some(Act::InstallRuntime(RuntimeKind::DittoSr)),
-                            can_install_system_runtime,
+                            can_install_dittosr,
                             acts,
                         );
                         if is_windows {

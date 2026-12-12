@@ -1842,17 +1842,23 @@ pub struct IntegrationSelection {
     pub streamline: bool,
     pub optiscaler: bool,
     pub mfg_unlocker: bool,
+    pub dittosr: bool,
 }
 
 impl IntegrationSelection {
     pub fn any(self) -> bool {
-        self.streamline || self.optiscaler || self.mfg_unlocker
+        self.streamline || self.optiscaler || self.mfg_unlocker || self.dittosr
+    }
+
+    pub fn windows_env_any(self) -> bool {
+        self.streamline || self.mfg_unlocker
     }
 }
 
 const STREAMLINE_REPO: &str = "NVIDIA-RTX/Streamline";
 const OPTISCALER_REPO: &str = "optiscaler/OptiScaler";
 const MFG_UNLOCKER_REPO: &str = "dashdogy/MFG-Unlocker";
+const DITTOSR_REPO: &str = "Vancete/DittoSR";
 
 fn latest_integration_asset(
     repo: &str,
@@ -1905,6 +1911,10 @@ fn is_optiscaler_archive(name: &str) -> bool {
 
 fn is_mfg_archive(name: &str) -> bool {
     name.contains("mfgunlocker") && name.ends_with(".zip")
+}
+
+fn is_dittosr_archive(name: &str) -> bool {
+    name == "dittosr.zip"
 }
 
 fn backup_existing(target: &Path, root: &Path, backup_root: &Path) -> Result<(), InstallError> {
@@ -2204,11 +2214,63 @@ fn install_mfg_unlocker(
     )
 }
 
+fn install_dittosr(
+    archive: &Path,
+    root: &Path,
+    backup_root: &Path,
+    progress: Progress,
+) -> Result<(), InstallError> {
+    let target_dir = root.join("bin").join("dittosr");
+    fs::create_dir_all(&target_dir)?;
+
+    // DittoSR's release ZIP contains the Windows DLLs used by both native
+    // Windows and Proton. Keep the files together in Larp/bin/dittosr so the
+    // game can discover the upscaler through LARP_DITTOSR_PATH.
+    for name in [
+        "amd_fidelityfx_dx12.dll",
+        "amd_fidelityfx_loader_dx12.dll",
+        "amd_fidelityfx_upscaler_dx12.dll",
+        "amd_fidelityfx_vk.dll",
+        "libxess.dll",
+        "nvngx.dll",
+    ] {
+        if find_zip_file(archive, name).is_ok() {
+            copy_zip_file(
+                archive,
+                name,
+                &target_dir.join(name),
+                root,
+                backup_root,
+                progress,
+                "Installing DittoSR",
+            )?;
+        }
+    }
+    if !target_dir.join("amd_fidelityfx_dx12.dll").is_file() {
+        return Err("The DittoSR archive is missing amd_fidelityfx_dx12.dll.".into());
+    }
+
+    // DittoSR keeps this file across upgrades. Copy the packaged default only
+    // on first install so user tuning is not overwritten by an update.
+    if !target_dir.join("dittosr.ini").is_file() && find_zip_file(archive, "dittosr.ini").is_ok() {
+        copy_zip_file(
+            archive,
+            "dittosr.ini",
+            &target_dir.join("dittosr.ini"),
+            root,
+            backup_root,
+            progress,
+            "Installing DittoSR",
+        )?;
+    }
+    Ok(())
+}
+
 /// Installs selected integrations from the latest official GitHub release of
 /// each project. Existing files are moved to a timestamped backup folder
 /// before replacement. These optional DLL integrations are supported by the
-/// Windows LARP build; the current Linux build uses its native Proton/FSR
-/// paths and does not install them.
+/// Windows LARP build, while DittoSR is also supported for Linux Proton builds
+/// because its upstream package provides the Windows DLLs used by Proton.
 pub fn install_integrations(
     root: &Path,
     selection: IntegrationSelection,
@@ -2221,7 +2283,7 @@ pub fn install_integrations(
     }
     if !windows && (selection.streamline || selection.mfg_unlocker || selection.optiscaler) {
         return Err(
-            "Optional DLL runtime installation is available in the Windows LARP build only; Linux uses native Proton/FSR paths.".into(),
+            "Streamline, OptiScaler, and MFG Unlocker are Windows-only. DittoSR is the installable third-party DLL runtime for Linux Proton.".into(),
         );
     }
     let temp = std::env::temp_dir().join(format!(
@@ -2254,6 +2316,13 @@ pub fn install_integrations(
                 temp.join("mfg-unlocker.zip"),
             ));
         }
+        if selection.dittosr {
+            downloads.push((
+                "DittoSR",
+                latest_integration_asset(DITTOSR_REPO, "DittoSR", is_dittosr_archive)?,
+                temp.join("dittosr.zip"),
+            ));
+        }
         for (name, asset, path) in &downloads {
             check_cancel(cancel)?;
             progress(&format!("Downloading {name}"), 0, asset.size);
@@ -2283,6 +2352,7 @@ pub fn install_integrations(
                     progress,
                 )?,
                 "MFG Unlocker" => install_mfg_unlocker(path, root, &backup_root, progress)?,
+                "DittoSR" => install_dittosr(path, root, &backup_root, progress)?,
                 _ => return Err(format!("Unknown integration: {name}.").into()),
             }
         }
@@ -2334,7 +2404,7 @@ pub fn sync_windows_integrations(
         managed_lines.push("LARP_MFG_UNLOCKER=1".into());
     }
     managed_lines.push("# END LARP LAUNCHER INTEGRATIONS".into());
-    if selection.any() {
+    if selection.windows_env_any() {
         lines.extend(managed_lines);
     }
     let mut output = lines.join("\n");
@@ -3090,6 +3160,8 @@ mod tests {
         assert!(launcher_asset_matches(
             "larp-launcher-v2.4.0-linux-x86_64.zip"
         ));
+        assert!(is_dittosr_archive("dittosr.zip"));
+        assert!(!is_dittosr_archive("dittosr-source.zip"));
         assert_eq!(versions_storage_root(""), versions_dir());
         assert_eq!(
             versions_dir_for_setting("/mnt/games/LARP", false),
@@ -3174,6 +3246,7 @@ mod tests {
                 streamline: true,
                 optiscaler: false,
                 mfg_unlocker: true,
+                dittosr: false,
             },
         )
         .unwrap();
@@ -3188,6 +3261,48 @@ mod tests {
         assert!(disabled.contains("CUSTOM_SETTING=keep"));
         assert!(!disabled.contains("LARP_FG_BACKEND"));
         assert!(!disabled.contains("LARP_MFG_UNLOCKER"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dittosr_installs_runtime_files_and_preserves_ini_on_update() {
+        let root = std::env::temp_dir().join(format!(
+            "larp-dittosr-install-test-{}-{}",
+            now_secs(),
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let archive = root.join("DittoSR.zip");
+        let file = File::create(&archive).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("build/amd_fidelityfx_dx12.dll", options)
+            .unwrap();
+        zip.write_all(b"ditto dll").unwrap();
+        zip.start_file("build/amd_fidelityfx_vk.dll", options)
+            .unwrap();
+        zip.write_all(b"ditto vk dll").unwrap();
+        zip.start_file("build/dittosr.ini", options).unwrap();
+        zip.write_all(b"sharpness=0.8\n").unwrap();
+        zip.finish().unwrap();
+
+        let backup = root.join("backup");
+        let progress = |_: &str, _: u64, _: u64| {};
+        install_dittosr(&archive, &root, &backup, &progress).unwrap();
+        let target = root.join("bin").join("dittosr");
+        assert_eq!(
+            fs::read(target.join("amd_fidelityfx_dx12.dll")).unwrap(),
+            b"ditto dll"
+        );
+        assert!(target.join("amd_fidelityfx_vk.dll").is_file());
+        fs::write(target.join("dittosr.ini"), "sharpness=0.2\n").unwrap();
+
+        install_dittosr(&archive, &root, &backup, &progress).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join("dittosr.ini")).unwrap(),
+            "sharpness=0.2\n"
+        );
+        assert!(backup.join("bin/dittosr/amd_fidelityfx_dx12.dll").is_file());
         fs::remove_dir_all(root).unwrap();
     }
 
