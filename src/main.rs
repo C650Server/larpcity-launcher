@@ -5,6 +5,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Sense, Stroke,
     TextStyle, UiBuilder, Vec2,
 };
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 #[cfg(unix)]
@@ -60,6 +61,7 @@ enum PickTarget {
 
 enum Msg {
     Releases(String, Result<(Vec<Release>, String), String>),
+    InstalledSizes(Vec<(PathBuf, u64)>),
     LauncherCheck(Result<Option<LauncherUpdate>, String>),
     LauncherUpdated(Result<(), String>),
     InstallDone(String, Result<(), Option<String>>),
@@ -178,6 +180,8 @@ struct App {
     rel_status: (String, bool),
     fetching: bool,
     installed: Vec<Installed>,
+    installed_sizes: HashMap<PathBuf, u64>,
+    size_scan_pending: bool,
     install_pick: String,
     base_pick: Option<String>,
     last_target: String,
@@ -559,6 +563,8 @@ impl App {
             rel_status: (String::new(), false),
             fetching: false,
             installed: Vec::new(),
+            installed_sizes: HashMap::new(),
+            size_scan_pending: false,
             install_pick: String::new(),
             base_pick: None,
             last_target: String::new(),
@@ -1024,6 +1030,14 @@ impl App {
 
     fn refresh_installed(&mut self) {
         self.installed = installed_versions_for_path(self.is_neo(), &self.cfg.versions_path);
+        self.installed_sizes
+            .retain(|path, _| self.installed.iter().any(|i| &i.root_dir == path));
+        for installed in &self.installed {
+            if installed.meta.size > 0 {
+                self.installed_sizes
+                    .insert(installed.root_dir.clone(), installed.meta.size);
+            }
+        }
         if !self
             .installed
             .iter()
@@ -1036,6 +1050,50 @@ impl App {
                 .unwrap_or_default();
         }
         self.last_target.clear(); // recompute the suggested base
+        self.start_installed_size_scan();
+    }
+
+    /// Older imported or manually registered versions may not have a stored
+    /// size.  Never calculate that recursively during a paint pass: opening a
+    /// dropdown can trigger several repaints and would otherwise rescan the
+    /// entire game directory on every one of them.
+    fn start_installed_size_scan(&mut self) {
+        if self.size_scan_pending {
+            return;
+        }
+        let roots: Vec<PathBuf> = self
+            .installed
+            .iter()
+            .filter(|installed| {
+                installed.meta.size == 0 && !self.installed_sizes.contains_key(&installed.root_dir)
+            })
+            .map(|installed| installed.root_dir.clone())
+            .collect();
+        if roots.is_empty() {
+            return;
+        }
+        self.size_scan_pending = true;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let sizes = roots
+                .into_iter()
+                .map(|root| {
+                    let size = dir_size(&root);
+                    (root, size)
+                })
+                .collect();
+            let _ = tx.send(Msg::InstalledSizes(sizes));
+            ctx.request_repaint();
+        });
+    }
+
+    fn installed_size(&self, installed: &Installed) -> Option<u64> {
+        if installed.meta.size > 0 {
+            Some(installed.meta.size)
+        } else {
+            self.installed_sizes.get(&installed.root_dir).copied()
+        }
     }
 
     fn rescan_protons(&mut self) {
@@ -1421,6 +1479,19 @@ impl App {
                     }
                     Err(e) => self.rel_status = (e, true),
                 }
+            }
+            Msg::InstalledSizes(sizes) => {
+                self.size_scan_pending = false;
+                for (path, size) in sizes {
+                    if self
+                        .installed
+                        .iter()
+                        .any(|installed| installed.root_dir == path)
+                    {
+                        self.installed_sizes.insert(path, size);
+                    }
+                }
+                self.start_installed_size_scan();
             }
             Msg::InstallDone(tag, res) => {
                 self.job = None;
@@ -3224,7 +3295,9 @@ impl App {
                         (Some(b), Some(u)) => format!(
                             "Copies {} ({}), downloads the update package ({}) and replaces the copied files with the files from {}. Your options.ini and controls.ini are kept.",
                             b.meta.tag,
-                            fmt_size(dir_size(&b.root_dir)),
+                            self.installed_size(b)
+                                .map(fmt_size)
+                                .unwrap_or_else(|| "calculating…".into()),
                             fmt_size(u.size),
                             rel.tag
                         ),
@@ -3300,7 +3373,7 @@ impl App {
                     ui.label(muted("Choose a release above and press Install. Your saves and launcher settings stay separate from the version files."));
                 });
             }
-            let rows: Vec<(String, String, String, String, u64, u64, bool, bool, bool)> = self
+            let rows: Vec<(String, String, String, String, Option<u64>, u64, bool, bool, bool)> = self
                 .installed
                 .iter()
                 .map(|i| {
@@ -3322,7 +3395,7 @@ impl App {
                         name,
                         fmt_date(&i.meta.published),
                         from,
-                        if i.meta.size == 0 { dir_size(&i.root_dir) } else { i.meta.size },
+                        self.installed_size(i),
                         i.meta.last_used,
                         i.meta.prerelease,
                         external,
@@ -3368,7 +3441,7 @@ impl App {
                         ui.label(muted(line));
                         ui.label(muted(format!(
                             "Installed size: {} • Last used: {}",
-                            fmt_size(size),
+                            size.map(fmt_size).unwrap_or_else(|| "calculating…".into()),
                             fmt_timestamp(last_used)
                         )));
                         ui.add_space(4.0);
@@ -3477,11 +3550,7 @@ impl App {
                                 .release(&tag)
                                 .map(|release| release.name.clone())
                                 .unwrap_or_else(|| installed_version.meta.name.clone());
-                            let size = if installed_version.meta.size == 0 {
-                                dir_size(&installed_version.root_dir)
-                            } else {
-                                installed_version.meta.size
-                            };
+                            let size = self.installed_size(&installed_version);
 
                             egui::Frame::NONE
                                 .fill(PANEL)
@@ -3504,7 +3573,8 @@ impl App {
                                     ui.label(muted(name));
                                     ui.label(muted(format!(
                                         "Installed size: {} • Last used: {}",
-                                        fmt_size(size),
+                                        size.map(fmt_size)
+                                            .unwrap_or_else(|| "calculating…".into()),
                                         fmt_timestamp(installed_version.meta.last_used)
                                     )));
                                     ui.add_space(4.0);

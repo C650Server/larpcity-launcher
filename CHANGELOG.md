@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.1.3 - 2026-12-12
+
+### Fixed
+
+- Versions and Saves no longer rescan large LARP folders during every UI repaint when installed
+  size metadata is missing.
+- Missing installed sizes are calculated in the background and cached, keeping tab navigation and
+  dropdown menus responsive while the scan completes.
+
 ## 4.1.2 - 2026-12-12
 
 ### Fixed
