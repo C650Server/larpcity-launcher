@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.2.0 - 2026-12-12
+
+### Changed
+
+- Windows Neo builds now disable the Mods page and force user mods off at launch; the Neo native
+  C++ layout is not modified by the regular LARP mod manager.
+- The Mods tab now uses runtime-style cards with per-mod enable/disable controls. Disabled DLL/ASI
+  files remain in the selected build's `mods` folder with a `.disabled` suffix.
+
 ## 4.1.3 - 2026-12-12
 
 ### Fixed

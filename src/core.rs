@@ -353,6 +353,10 @@ pub struct Config {
     pub setup_completed: bool,
     /// Third-party DLL integrations are always opt-in and disabled by default.
     pub third_party_integrations: bool,
+    /// Loads DLL/ASI files from the selected LARP version's mods folder.
+    pub mods_enabled: bool,
+    /// Version whose mods folder is managed by the Mods page.
+    pub mods_version: String,
 }
 
 impl Default for Config {
@@ -387,6 +391,8 @@ impl Default for Config {
             modern_ui: true,
             setup_completed: false,
             third_party_integrations: false,
+            mods_enabled: false,
+            mods_version: String::new(),
         }
     }
 }
@@ -465,6 +471,63 @@ pub fn saves_dir_for(root: &Path) -> PathBuf {
         let _ = root;
         larp_home.join("data").join("7952987A").join("saves")
     }
+}
+
+/// User-provided LARP plugins live beside the selected build's launcher.
+pub fn mods_dir_for(root: &Path) -> PathBuf {
+    root.join("mods")
+}
+
+#[derive(Clone)]
+pub struct ModFile {
+    pub path: PathBuf,
+    pub name: String,
+    pub enabled: bool,
+}
+
+/// Return direct DLL/ASI plugins from a build's mods folder. Disabled plugins
+/// stay in that folder with a `.disabled` suffix, so they can be toggled back
+/// on without losing their original filename. Nested folders are left alone.
+pub fn list_mod_files(root: &Path) -> Vec<ModFile> {
+    let Ok(entries) = fs::read_dir(mods_dir_for(root)) else {
+        return Vec::new();
+    };
+    let mut files = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter_map(|path| {
+            if !path.is_file() {
+                return None;
+            }
+            let enabled = path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi")
+            });
+            let disabled = path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("disabled"));
+            let name = if enabled {
+                path.file_name()?.to_string_lossy().into_owned()
+            } else if disabled {
+                let stem = path.file_stem()?;
+                let stem_path = Path::new(stem);
+                if !stem_path.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi")
+                }) {
+                    return None;
+                }
+                stem.to_string_lossy().into_owned()
+            } else {
+                return None;
+            };
+            Some(ModFile {
+                path,
+                name,
+                enabled,
+            })
+        })
+        .collect::<Vec<_>>();
+    files.sort_by_key(|mod_file| mod_file.name.to_ascii_lowercase());
+    files
 }
 
 pub fn export_saves(source: &Path, archive_path: &Path) -> io::Result<usize> {

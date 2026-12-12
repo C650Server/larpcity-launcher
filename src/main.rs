@@ -36,6 +36,7 @@ enum Page {
     Versions,
     Saves,
     Runtimes,
+    Mods,
     Settings,
     GameSettings,
     Logs,
@@ -55,6 +56,7 @@ enum PickTarget {
     MfgFile,
     ConfigImport,
     SavesImport,
+    ModFile,
     VersionsPath,
     ExistingInstall,
 }
@@ -123,6 +125,9 @@ enum Act {
     },
     SelectSaveVersion(String),
     OpenSaves,
+    ToggleMod(PathBuf),
+    RemoveMod(PathBuf),
+    OpenMods,
     SetNeo(bool),
     CheckLauncherUpdate,
     ApplyLauncherUpdate,
@@ -644,6 +649,10 @@ impl App {
 
     fn is_neo(&self) -> bool {
         self.cfg.neo_enabled
+    }
+
+    fn mods_supported(&self) -> bool {
+        !(cfg!(windows) && self.is_neo())
     }
 
     fn accent(&self) -> Color32 {
@@ -1183,6 +1192,200 @@ impl App {
         self.installed.iter().find(|i| i.meta.tag == tag)
     }
 
+    fn mods_installation(&self) -> Option<Installed> {
+        if !self.mods_supported() {
+            return None;
+        }
+        let tag = if self.cfg.mods_version.trim().is_empty() {
+            self.cfg.selected_version.trim()
+        } else {
+            self.cfg.mods_version.trim()
+        };
+        (!tag.is_empty())
+            .then(|| self.installed_by_tag(tag).cloned())
+            .flatten()
+    }
+
+    fn install_mod_from_path(&mut self, source: &PathBuf) {
+        if self.running.is_some() || self.job.is_some() {
+            self.alert(
+                "Launcher is busy",
+                "Stop the game and wait for any install to finish before changing mods.",
+            );
+            return;
+        }
+        let Some(inst) = self.mods_installation() else {
+            self.alert(
+                "No mod target selected",
+                "Install a LARP version first, then choose it in the Mods tab.",
+            );
+            return;
+        };
+        if !source.is_file() {
+            self.alert(
+                "Mod file not found",
+                format!("The selected file does not exist:\n{}", source.display()),
+            );
+            return;
+        }
+        let supported = source
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi"));
+        if !supported {
+            self.alert(
+                "Unsupported mod file",
+                "Choose a LARP mod with a .dll or .asi extension.",
+            );
+            return;
+        }
+        let Some(name) = source.file_name() else {
+            return;
+        };
+        let target_dir = mods_dir_for(&inst.root_dir);
+        let target = target_dir.join(name);
+        if source.canonicalize().ok() == target.canonicalize().ok() {
+            self.alert(
+                "Mod already installed",
+                format!(
+                    "{} is already in this version's mods folder.",
+                    name.to_string_lossy()
+                ),
+            );
+            return;
+        }
+        match fs::create_dir_all(&target_dir).and_then(|_| fs::copy(source, &target)) {
+            Ok(_) => {
+                self.log_line(&format!(
+                    "[launcher] Installed mod {} for {}.\n",
+                    target.display(),
+                    inst.meta.tag
+                ));
+                self.alert(
+                    "Mod installed",
+                    format!(
+                        "Copied the mod to:\n{}\n\nMods remain disabled until you enable them for {}.",
+                        target.display(),
+                        inst.meta.tag
+                    ),
+                );
+            }
+            Err(error) => self.alert("Could not install mod", error.to_string()),
+        }
+    }
+
+    fn toggle_mod(&mut self, path: &PathBuf) {
+        if self.running.is_some() || self.job.is_some() {
+            self.alert(
+                "Launcher is busy",
+                "Stop the game and wait for any install to finish before changing mods.",
+            );
+            return;
+        }
+        let Some(inst) = self.mods_installation() else {
+            return;
+        };
+        let mods_dir = mods_dir_for(&inst.root_dir);
+        let Ok(mods_dir) = mods_dir.canonicalize() else {
+            return;
+        };
+        let Ok(candidate) = path.canonicalize() else {
+            return;
+        };
+        if candidate.parent() != Some(mods_dir.as_path()) {
+            self.alert(
+                "Invalid mod path",
+                "Only files directly inside the selected mods folder can be changed.",
+            );
+            return;
+        }
+        let Some(file_name) = path.file_name() else {
+            return;
+        };
+        let enabled = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi"));
+        let disabled = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("disabled"));
+        let target = if enabled {
+            path.with_file_name(format!("{}.disabled", file_name.to_string_lossy()))
+        } else if disabled {
+            path.with_file_name(path.file_stem().unwrap_or(file_name))
+        } else {
+            self.alert(
+                "Unsupported mod file",
+                "Only .dll and .asi mods can be toggled.",
+            );
+            return;
+        };
+        if target.exists() {
+            self.alert(
+                "Mod filename conflict",
+                format!(
+                    "Cannot toggle {} because {} already exists.",
+                    file_name.to_string_lossy(),
+                    target.display()
+                ),
+            );
+            return;
+        }
+        match fs::rename(path, &target) {
+            Ok(()) => self.log_line(&format!(
+                "[launcher] {} mod {} for {}.\n",
+                if enabled { "Disabled" } else { "Enabled" },
+                file_name.to_string_lossy(),
+                inst.meta.tag
+            )),
+            Err(error) => self.alert("Could not change mod state", error.to_string()),
+        }
+    }
+
+    fn remove_mod(&mut self, path: &PathBuf) {
+        if self.running.is_some() || self.job.is_some() {
+            self.alert(
+                "Launcher is busy",
+                "Stop the game and wait for any install to finish before changing mods.",
+            );
+            return;
+        }
+        let Some(inst) = self.mods_installation() else {
+            return;
+        };
+        let mods_dir = mods_dir_for(&inst.root_dir);
+        let Ok(mods_dir) = mods_dir.canonicalize() else {
+            return;
+        };
+        let Ok(candidate) = path.canonicalize() else {
+            return;
+        };
+        if candidate.parent() != Some(mods_dir.as_path()) {
+            self.alert(
+                "Invalid mod path",
+                "Only files directly inside the selected mods folder can be removed.",
+            );
+            return;
+        }
+        match fs::remove_file(path) {
+            Ok(()) => self.log_line(&format!(
+                "[launcher] Removed mod {} from {}.\n",
+                path.display(),
+                inst.meta.tag
+            )),
+            Err(error) => self.alert("Could not remove mod", error.to_string()),
+        }
+    }
+
+    fn open_mods_folder(&mut self) {
+        let Some(inst) = self.mods_installation() else {
+            self.alert(
+                "No mod target selected",
+                "Install a LARP version first, then choose it in the Mods tab.",
+            );
+            return;
+        };
+        self.open_dir(mods_dir_for(&inst.root_dir));
+    }
+
     fn is_installed(&self, tag: &str) -> bool {
         self.installed_by_tag(tag).is_some()
     }
@@ -1597,6 +1800,9 @@ impl App {
                         PickTarget::SavesImport => {
                             self.import_saves_from(&PathBuf::from(p));
                         }
+                        PickTarget::ModFile => {
+                            self.install_mod_from_path(&PathBuf::from(p));
+                        }
                         PickTarget::Proton => {
                             self.cfg.proton_path = p;
                             self.proton_custom = true;
@@ -1655,6 +1861,15 @@ impl App {
                 data_home()
                     .join("larp-launcher")
                     .join("saves")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            PickTarget::ModFile => (
+                false,
+                "Select a LARP mod DLL or ASI".to_string(),
+                self.mods_installation()
+                    .map(|installed| mods_dir_for(&installed.root_dir))
+                    .unwrap_or_else(|| data_home().join("larp-launcher"))
                     .to_string_lossy()
                     .into_owned(),
             ),
@@ -2026,6 +2241,20 @@ impl App {
                     .to_string_lossy()
                     .into_owned(),
             ));
+        }
+        // LARP's native loader uses this switch to disable user plugins. Keep
+        // it explicit so a copied DLL can never become active accidentally,
+        // and only enable mods for the build selected on the Mods page.
+        let mods_target = if self.cfg.mods_version.trim().is_empty() {
+            self.cfg.selected_version.trim()
+        } else {
+            self.cfg.mods_version.trim()
+        };
+        let mods_active =
+            self.mods_supported() && self.cfg.mods_enabled && mods_target == inst.meta.tag;
+        env.retain(|(key, _)| key != "LARP_NO_MODS");
+        if !mods_active {
+            env.push(("LARP_NO_MODS".into(), "1".into()));
         }
         if cfg!(windows) {
             return Some((inst, env));
@@ -2663,6 +2892,9 @@ impl App {
                     self.open_dir(path);
                 }
             }
+            Act::ToggleMod(path) => self.toggle_mod(&path),
+            Act::RemoveMod(path) => self.remove_mod(&path),
+            Act::OpenMods => self.open_mods_folder(),
             Act::OpenUrl(url) => {
                 open_with_xdg(&url);
             }
@@ -2725,25 +2957,27 @@ impl App {
                     (Page::Versions, "Versions"),
                     (Page::Saves, "Saves"),
                     (Page::Runtimes, "Runtimes"),
+                    (Page::Mods, "Mods"),
                     (Page::Settings, "Settings"),
                     (Page::GameSettings, "Game settings"),
                     (Page::Logs, "Logs"),
                 ] {
                     let active = self.page == page;
+                    let selectable = page != Page::Mods || self.mods_supported();
                     let (rect, resp) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
-                    if active || resp.hovered() {
+                    if active || (selectable && resp.hovered()) {
                         ui.painter().rect_filled(
                             rect,
                             CornerRadius::same(6),
                             if active {
-                                PANEL
+                                if selectable { PANEL } else { PANEL.gamma_multiply(0.65) }
                             } else {
                                 Color32::from_rgb(0x22, 0x23, 0x25)
                             },
                         );
                     }
-                    if active {
+                    if active && selectable {
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(
                                 rect.min + Vec2::new(2.0, 5.0),
@@ -2758,12 +2992,25 @@ impl App {
                         Align2::LEFT_CENTER,
                         label,
                         FontId::proportional(16.0),
-                        if active || resp.hovered() { TEXT } else { MUTED },
+                        if !selectable {
+                            MUTED.gamma_multiply(0.55)
+                        } else if active || resp.hovered() {
+                            TEXT
+                        } else {
+                            MUTED
+                        },
                     );
-                    if resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
+                    let resp = resp.on_hover_cursor(if selectable {
+                        egui::CursorIcon::PointingHand
+                    } else {
+                        egui::CursorIcon::NotAllowed
+                    });
+                    let resp = if selectable {
+                        resp
+                    } else {
+                        resp.on_hover_text("Mods are disabled for Windows Neo builds.")
+                    };
+                    if selectable && resp.clicked() {
                         acts.push(Act::Goto(page));
                     }
                 }
@@ -3660,6 +3907,255 @@ impl App {
                         }
                     });
             });
+    }
+
+    fn page_mods(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        if !self.mods_supported() {
+            egui::CentralPanel::default()
+                .frame(page_frame(18, self.cfg.modern_ui))
+                .show(ctx, |ui| {
+                    page_heading(
+                        ui,
+                        "Mods",
+                        "User mods are not available for LARP Neo builds.",
+                        self.accent(),
+                        self.cfg.modern_ui,
+                    );
+                    card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Mods disabled for LARP Neo")
+                                .size(18.0)
+                                .strong()
+                                .color(MUTED),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(muted(
+                            "Windows Neo uses a separate native C++ build layout. The launcher will not install, enable, or load user DLL/ASI mods for Neo.",
+                        ));
+                        ui.add_space(5.0);
+                        ui.label(
+                            RichText::new(
+                                "Switch the build channel to Normal to manage mods for regular LARP versions.",
+                            )
+                            .color(WARN),
+                        );
+                    });
+                });
+            return;
+        }
+        let installed = self.installed.clone();
+        let mut target_tag = if self.cfg.mods_version.trim().is_empty() {
+            self.cfg.selected_version.clone()
+        } else {
+            self.cfg.mods_version.clone()
+        };
+        if !installed
+            .iter()
+            .any(|installed| installed.meta.tag == target_tag)
+        {
+            target_tag = installed
+                .iter()
+                .find(|installed| installed.meta.tag == self.cfg.selected_version)
+                .or_else(|| installed.first())
+                .map(|installed| installed.meta.tag.clone())
+                .unwrap_or_default();
+        }
+        let target = installed
+            .iter()
+            .find(|installed| installed.meta.tag == target_tag)
+            .cloned();
+        let mods = target
+            .as_ref()
+            .map(|installed| list_mod_files(&installed.root_dir))
+            .unwrap_or_default();
+        let idle = self.running.is_none() && self.job.is_none();
+
+        egui::CentralPanel::default()
+            .frame(page_frame(18, self.cfg.modern_ui))
+            .show(ctx, |ui| {
+                page_heading(
+                    ui,
+                    "Mods",
+                    "Install trusted user plugins into one selected LARP version.",
+                    self.accent(),
+                    self.cfg.modern_ui,
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("mods_page_scroll")
+                    .max_height(ui.available_height())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                            ui.label(RichText::new("Safety warning").size(17.0).strong());
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(
+                                    "Mods can cause crashes, instability, or save problems. User-provided mods are not verified to be safe by the launcher. Only install files you trust and keep a backup of your saves.",
+                                )
+                                .color(WARN),
+                            );
+                            ui.add_space(5.0);
+                            ui.checkbox(
+                                &mut self.cfg.mods_enabled,
+                                "Enable mods when launching the selected version",
+                            );
+                            ui.label(muted(
+                                "Mods are opt-in. When disabled, the launcher tells LARP not to load user plugins.",
+                            ));
+                        });
+
+                        ui.add_space(10.0);
+                        card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                            ui.label(RichText::new("Mod target").size(17.0).strong());
+                            ui.label(muted(
+                                "Choose which installed version receives the mod files and loads them when enabled.",
+                            ));
+                            ui.add_space(5.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Version");
+                                egui::ComboBox::from_id_salt("mods_target_version")
+                                    .width(420.0)
+                                    .selected_text(if target_tag.is_empty() {
+                                        "No installed versions"
+                                    } else {
+                                        target_tag.as_str()
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for installed in &installed {
+                                            ui.selectable_value(
+                                                &mut target_tag,
+                                                installed.meta.tag.clone(),
+                                                installed.meta.tag.clone(),
+                                            );
+                                        }
+                                    });
+                            });
+                            if let Some(installed) = &target {
+                                ui.label(muted(format!(
+                                    "Mods folder: {}",
+                                    mods_dir_for(&installed.root_dir).display()
+                                )));
+                            } else {
+                                ui.label(
+                                    RichText::new("Install a LARP version before adding mods.")
+                                        .color(WARN),
+                                );
+                            }
+                            ui.add_space(5.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(idle && target.is_some(), egui::Button::new("Install mod DLL/ASI…"))
+                                    .clicked()
+                                {
+                                    acts.push(Act::Browse(PickTarget::ModFile));
+                                }
+                                if ui
+                                    .add_enabled(target.is_some(), egui::Button::new("Open mods folder"))
+                                    .clicked()
+                                {
+                                    acts.push(Act::OpenMods);
+                                }
+                            });
+                            if !idle {
+                                ui.label(muted(
+                                    "Stop the game and wait for installations to finish before changing mods.",
+                                ));
+                            }
+                        });
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.heading("Installed mods");
+                            if self.cfg.mods_enabled && target.is_some() {
+                                badge(ui, "MODS ENABLED", OK);
+                            } else {
+                                badge(ui, "MODS DISABLED", MUTED);
+                            }
+                        });
+                        ui.label(muted(
+                            "Toggle each plugin independently. Disabled plugins remain in the mods folder with a .disabled suffix.",
+                        ));
+                        ui.add_space(6.0);
+                        if mods.is_empty() {
+                            card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                                ui.label(muted(
+                                    "No direct .dll or .asi mods are installed for this version.",
+                                ));
+                            });
+                        } else {
+                            for mod_file in &mods {
+                                egui::Frame::NONE
+                                    .fill(PANEL)
+                                    .stroke(Stroke::new(1.0_f32, BORDER))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .corner_radius(8)
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let mut enabled = mod_file.enabled;
+                                            if ui
+                                                .add_enabled(
+                                                    idle,
+                                                    egui::Checkbox::without_text(&mut enabled),
+                                                )
+                                                .changed()
+                                            {
+                                                acts.push(Act::ToggleMod(mod_file.path.clone()));
+                                            }
+                                            ui.vertical(|ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new(&mod_file.name)
+                                                            .size(16.0)
+                                                            .strong(),
+                                                    );
+                                                    badge(
+                                                        ui,
+                                                        if mod_file.enabled {
+                                                            "ENABLED"
+                                                        } else {
+                                                            "DISABLED"
+                                                        },
+                                                        if mod_file.enabled { OK } else { MUTED },
+                                                    );
+                                                });
+                                                ui.label(muted(if mod_file.enabled {
+                                                    "This plugin will be loaded for the selected LARP version."
+                                                } else {
+                                                    "This plugin is kept on disk but will not be loaded."
+                                                }));
+                                                ui.label(muted(format!(
+                                                    "{}",
+                                                    mod_file.path.display()
+                                                )));
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            idle,
+                                                            egui::Button::new("Remove"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        acts.push(Act::RemoveMod(
+                                                            mod_file.path.clone(),
+                                                        ));
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(8.0);
+                            }
+                        }
+                    });
+            });
+
+        if self.cfg.mods_version != target_tag {
+            self.cfg.mods_version = target_tag;
+        }
     }
 
     fn page_settings(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
@@ -5512,6 +6008,7 @@ impl eframe::App for App {
             Page::Versions => self.page_versions(ctx, &mut acts),
             Page::Saves => self.page_saves(ctx, &mut acts),
             Page::Runtimes => self.page_runtimes_v2(ctx, &mut acts),
+            Page::Mods => self.page_mods(ctx, &mut acts),
             Page::Settings => self.page_settings(ctx, &mut acts),
             Page::GameSettings => self.page_game_settings(ctx, &mut acts),
             Page::Logs => self.page_logs(ctx, &mut acts),

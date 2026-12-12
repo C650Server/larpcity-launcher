@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **4.1.3**
+Current release: **4.2.0**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -12,6 +12,9 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - Linux Proton discovery and setup support.
 - Dedicated **Runtimes** tab for optional upscaling, frame-generation, Proton/Wine, and middleware
   runtimes.
+- Dedicated **Mods** tab with runtime-style cards, per-mod enable/disable controls, version targeting,
+  and direct installation into the selected LARP build's `mods` folder. Mods are unavailable for
+  Windows Neo builds.
 - Platform-aware runtime installer: DittoSR is available for Windows and Linux Proton builds;
   OptiScaler, NVIDIA Streamline, and MFG Unlocker remain Windows-only and are visibly disabled on Linux.
 - Enable controls and original GitHub links for NVIDIA DLSS/DLSS-G, Intel XeSS/XeFG, AMD FSR 4 /
