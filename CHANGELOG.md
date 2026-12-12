@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.3.0 - 2026-12-12
+
+### Changed
+
+- Restoring a save snapshot now asks for confirmation before replacing the current saves.
+- The confirmation clearly warns that overwrite deletes the current save and offers **Overwrite**,
+  **Create a backup and overwrite**, or **Cancel**.
+
 ## 4.2.1 - 2026-12-12
 
 ### Changed

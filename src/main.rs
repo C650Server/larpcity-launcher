@@ -82,6 +82,7 @@ enum Dialog {
     Alert(String, String),
     ConfirmStop,
     ConfirmUninstall(String),
+    ConfirmRestoreSave(PathBuf),
     ImportExisting,
     SetupFirst,
     FirstRunSetup,
@@ -2732,6 +2733,27 @@ impl App {
     }
 
     fn restore_save_snapshot(&mut self, archive: &PathBuf) {
+        let Some(_destination) = self.selected_saves_dir() else {
+            self.alert(
+                "No version selected",
+                "Install and select a version before restoring saves.",
+            );
+            return;
+        };
+        if !archive.is_file() {
+            self.alert(
+                "Snapshot not found",
+                format!(
+                    "The selected snapshot no longer exists:\n{}",
+                    archive.display()
+                ),
+            );
+            return;
+        }
+        self.dialog = Some(Dialog::ConfirmRestoreSave(archive.clone()));
+    }
+
+    fn restore_save_snapshot_now(&mut self, archive: &PathBuf, create_backup: bool) {
         let Some(destination) = self.selected_saves_dir() else {
             self.alert(
                 "No version selected",
@@ -2740,18 +2762,20 @@ impl App {
             return;
         };
         if destination.is_dir() {
-            let backup = snapshot_saves(
-                &destination,
-                if self.is_neo() { "neo" } else { "regular" },
-                &self.cfg.selected_version,
-                "before-restore",
-            );
-            if let Err(error) = backup {
-                self.alert(
-                    "Restore stopped",
-                    format!("Could not create the automatic backup:\n{error}"),
+            if create_backup {
+                let backup = snapshot_saves(
+                    &destination,
+                    if self.is_neo() { "neo" } else { "regular" },
+                    &self.cfg.selected_version,
+                    "before-restore",
                 );
-                return;
+                if let Err(error) = backup {
+                    self.alert(
+                        "Restore stopped",
+                        format!("Could not create the backup:\n{error}"),
+                    );
+                    return;
+                }
             }
         }
         match restore_saves(archive, &destination) {
@@ -2762,7 +2786,17 @@ impl App {
                 ));
                 self.alert(
                     "Save restored",
-                    format!("Restored {count} file(s) from:\n{}", archive.display()),
+                    if create_backup {
+                        format!(
+                            "Restored {count} file(s) from:\n{}\n\nA backup of the previous saves was created first.",
+                            archive.display()
+                        )
+                    } else {
+                        format!(
+                            "Restored {count} file(s) from:\n{}\n\nThe previous saves were overwritten.",
+                            archive.display()
+                        )
+                    },
                 );
             }
             Err(error) => self.alert("Save restore failed", error),
@@ -3851,7 +3885,7 @@ impl App {
                             }
                         });
                         ui.label(muted(
-                            "Imports and restores automatically create a dated backup first.",
+                            "Imports create a dated backup automatically. Restoring a snapshot asks whether to overwrite directly or create a backup first.",
                         ));
                     });
                     ui.add_space(12.0);
@@ -5862,6 +5896,19 @@ impl App {
                     vec![("Uninstall", Some(RED), 1), ("Cancel", None, 0)]
                 },
             ),
+            Dialog::ConfirmRestoreSave(archive) => (
+                "Overwrite current save?".into(),
+                format!(
+                    "Restoring this snapshot will delete the current save files for {} and replace them with the snapshot.\n\nSnapshot:\n{}\n\nChoose Overwrite to continue without a backup, or Create a backup to save the current files first.",
+                    self.cfg.selected_version,
+                    archive.display()
+                ),
+                vec![
+                    ("Overwrite", Some(RED), 1),
+                    ("Create a backup and overwrite", None, 2),
+                    ("Cancel", None, 0),
+                ],
+            ),
             Dialog::SetupFirst => (
                 "Proton setup has not been run".into(),
                 "Without it ray tracing stays off and the world can render black. Run setup now?".into(),
@@ -5920,6 +5967,12 @@ impl App {
                     }
                     self.refresh_installed();
                 }
+            }
+            (Some(1), Dialog::ConfirmRestoreSave(path)) => {
+                self.restore_save_snapshot_now(&path, false);
+            }
+            (Some(2), Dialog::ConfirmRestoreSave(path)) => {
+                self.restore_save_snapshot_now(&path, true);
             }
             (Some(1), Dialog::SetupFirst) => self.run_setup(false),
             (Some(2), Dialog::SetupFirst) => self.launch_game(),
