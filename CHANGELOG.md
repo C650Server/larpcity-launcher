@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.0.1 - 2026-12-13
+
+### Fixed
+
+- Replaced the malformed locked-achievement artwork with a clean vector lock icon.
+- Made achievement progress bars thinner while keeping their percentage labels readable.
+
 ## 5.0.0 - 2026-12-13
 
 ### Added

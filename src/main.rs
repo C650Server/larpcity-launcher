@@ -361,17 +361,36 @@ fn achievement_lock(ui: &mut egui::Ui, size: f32) {
     let painter = ui.painter();
     let center = rect.center();
     let lock_color = MUTED.gamma_multiply(0.72);
-    painter.circle_stroke(
-        center + Vec2::new(0.0, -size * 0.08),
-        size * 0.2,
-        Stroke::new((size * 0.08).max(2.0), lock_color),
-    );
+    let shackle_center = center + Vec2::new(0.0, -size * 0.08);
+    let shackle_radius = size * 0.22;
+    let shackle_points = (0..=20)
+        .map(|step| {
+            let angle = std::f32::consts::PI - std::f32::consts::PI * (step as f32 / 20.0);
+            shackle_center + Vec2::new(shackle_radius * angle.cos(), -shackle_radius * angle.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        shackle_points,
+        Stroke::new((size * 0.07).max(2.0), lock_color),
+    ));
     let body = egui::Rect::from_center_size(
-        center + Vec2::new(0.0, size * 0.13),
-        Vec2::new(size * 0.54, size * 0.42),
+        center + Vec2::new(0.0, size * 0.14),
+        Vec2::new(size * 0.58, size * 0.44),
     );
-    painter.rect_filled(body, size * 0.08, lock_color);
-    painter.circle_filled(center + Vec2::new(0.0, size * 0.13), size * 0.045, SIDE);
+    painter.rect_filled(
+        body,
+        CornerRadius::same((size * 0.08).round() as u8),
+        lock_color,
+    );
+    let keyhole = center + Vec2::new(0.0, size * 0.14);
+    painter.circle_filled(keyhole, size * 0.045, SIDE);
+    painter.line_segment(
+        [
+            keyhole + Vec2::new(0.0, size * 0.035),
+            keyhole + Vec2::new(0.0, size * 0.11),
+        ],
+        Stroke::new((size * 0.045).max(1.0), SIDE),
+    );
 }
 
 fn show_achievement_icon(
@@ -5072,6 +5091,7 @@ impl App {
                         ui.add(
                             egui::ProgressBar::new(f32::from(progress.percent) / 100.0)
                                 .desired_width(ui.available_width())
+                                .desired_height(if self.cfg.modern_ui { 16.0 } else { 14.0 })
                                 .text(format!("{}%", progress.percent))
                                 .fill(if unlocked { self.accent() } else { BORDER }),
                         );
