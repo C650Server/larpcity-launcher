@@ -1,13 +1,16 @@
+mod achievement_icons;
+mod achievements;
 mod core;
 
 use crate::core::*;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Sense, Stroke,
-    TextStyle, UiBuilder, Vec2,
+    self, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Margin, RichText, Sense,
+    Stroke, TextStyle, UiBuilder, Vec2,
 };
-use std::collections::HashMap;
+use image::ImageReader;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Cursor, Read};
 #[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
@@ -15,6 +18,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const BUNDLED_ACHIEVEMENTS_DLL: &[u8] = include_bytes!("../assets/achievements.dll");
+const FLUXER_LOGO_PNG: &[u8] = include_bytes!("../assets/fluxer-logo.png");
+const GITHUB_LOGO_PNG: &[u8] = include_bytes!("../assets/github-logo.png");
 
 const BG: Color32 = Color32::from_rgb(0x23, 0x25, 0x27);
 const SIDE: Color32 = Color32::from_rgb(0x1a, 0x1b, 0x1d);
@@ -24,11 +31,17 @@ const BORDER: Color32 = Color32::from_rgb(0x4a, 0x4d, 0x52);
 const TEXT: Color32 = Color32::from_rgb(0xec, 0xeb, 0xe8);
 const MUTED: Color32 = Color32::from_rgb(0xa2, 0xa6, 0xac);
 const GREEN: Color32 = Color32::from_rgb(0x3c, 0x85, 0x27);
+const MINT: Color32 = Color32::from_rgb(0x49, 0xd3, 0xa6);
 const BLUE: Color32 = Color32::from_rgb(0x2d, 0x7d, 0xd2);
 const RED: Color32 = Color32::from_rgb(0xb3, 0x41, 0x2f);
 const SEL: Color32 = Color32::from_rgb(0x3f, 0x4d, 0x3b);
 const OK: Color32 = Color32::from_rgb(0x7f, 0xc1, 0x6a);
 const WARN: Color32 = Color32::from_rgb(0xe0, 0xb2, 0x52);
+const MODERN_BG: Color32 = Color32::from_rgb(0x10, 0x18, 0x20);
+const MODERN_SIDE: Color32 = Color32::from_rgb(0x0d, 0x14, 0x1b);
+const MODERN_PANEL: Color32 = Color32::from_rgb(0x18, 0x26, 0x31);
+const MODERN_PANEL2: Color32 = Color32::from_rgb(0x21, 0x34, 0x40);
+const MODERN_BORDER: Color32 = Color32::from_rgb(0x36, 0x55, 0x63);
 
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
@@ -37,9 +50,11 @@ enum Page {
     Saves,
     Runtimes,
     Mods,
+    Achievements,
     Settings,
     GameSettings,
     Logs,
+    Info,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -132,6 +147,8 @@ enum Act {
     ToggleMod(PathBuf),
     RemoveMod(PathBuf),
     OpenMods,
+    InstallAchievements,
+    OpenAchievementsDir,
     SetNeo(bool),
     CheckLauncherUpdate,
     ApplyLauncherUpdate,
@@ -175,7 +192,19 @@ struct Running {
     pid: i32,
     kind: Kind,
     tag: String,
+    started: Instant,
     stop_at: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct AchievementProgress {
+    percent: u8,
+    unlocked_at: u64,
+}
+
+struct AchievementToast {
+    id: u32,
+    until: Instant,
 }
 
 struct App {
@@ -221,6 +250,15 @@ struct App {
     repository_warning: String,
     release_source: String,
     existing_import: Option<ExistingImportDraft>,
+    achievement_progress: BTreeMap<u32, AchievementProgress>,
+    achievement_next_scan: Instant,
+    achievement_quiet_until: Option<Instant>,
+    achievement_toast: Option<AchievementToast>,
+    achievement_status: String,
+    achievement_icon_paths: HashMap<u32, Option<PathBuf>>,
+    achievement_textures: HashMap<(u32, bool), egui::TextureHandle>,
+    fluxer_logo_texture: Option<egui::TextureHandle>,
+    github_logo_texture: Option<egui::TextureHandle>,
 }
 
 fn now_ms() -> u64 {
@@ -241,6 +279,115 @@ fn fmt_duration(seconds: f64) -> String {
         format!("{}m {:02}s", seconds / 60, seconds % 60)
     } else {
         format!("{seconds}s")
+    }
+}
+
+fn fmt_playtime(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!("{}h {:02}m", seconds / 3600, (seconds / 60) % 60)
+    } else if seconds >= 60 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+fn read_achievement_progress(path: &PathBuf) -> BTreeMap<u32, AchievementProgress> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let mut progress = BTreeMap::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let Some((id_text, percent_text)) = fields.get(0).zip(fields.get(1)) else {
+            continue;
+        };
+        let (Ok(id), Ok(percent)) = (id_text.parse::<u32>(), percent_text.parse::<u16>()) else {
+            continue;
+        };
+        if id == 0 || id > 4096 {
+            continue;
+        }
+        let unlocked_at = fields
+            .get(2)
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        progress.insert(
+            id,
+            AchievementProgress {
+                percent: percent.min(100) as u8,
+                unlocked_at,
+            },
+        );
+    }
+    progress
+}
+
+fn is_managed_achievement_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("achievements.dll")
+        || name.eq_ignore_ascii_case("achievements.dll.disabled")
+}
+
+fn achievement_medal(ui: &mut egui::Ui, size: f32, unlocked: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center();
+    let radius = size * 0.34;
+    let gold = if unlocked {
+        Color32::from_rgb(0xf0, 0xb9, 0x4f)
+    } else {
+        MUTED.gamma_multiply(0.55)
+    };
+    painter.circle_filled(center, radius, gold);
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(1.5_f32, TEXT.gamma_multiply(0.75)),
+    );
+    painter.text(
+        center + Vec2::new(0.0, 1.0),
+        Align2::CENTER_CENTER,
+        "★",
+        FontId::proportional(size * 0.34),
+        if unlocked { PANEL } else { SIDE },
+    );
+}
+
+fn achievement_lock(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center();
+    let lock_color = MUTED.gamma_multiply(0.72);
+    painter.circle_stroke(
+        center + Vec2::new(0.0, -size * 0.08),
+        size * 0.2,
+        Stroke::new((size * 0.08).max(2.0), lock_color),
+    );
+    let body = egui::Rect::from_center_size(
+        center + Vec2::new(0.0, size * 0.13),
+        Vec2::new(size * 0.54, size * 0.42),
+    );
+    painter.rect_filled(body, size * 0.08, lock_color);
+    painter.circle_filled(center + Vec2::new(0.0, size * 0.13), size * 0.045, SIDE);
+}
+
+fn show_achievement_icon(
+    ui: &mut egui::Ui,
+    texture: Option<egui::TextureHandle>,
+    size: f32,
+    unlocked: bool,
+) {
+    if let Some(texture) = texture {
+        ui.add(
+            egui::Image::from_texture(&texture)
+                .fit_to_exact_size(Vec2::splat(size))
+                .corner_radius(6),
+        );
+    } else {
+        achievement_medal(ui, size, unlocked);
     }
 }
 
@@ -299,39 +446,63 @@ fn setup_style(ctx: &egui::Context, neo: bool, modern: bool) {
     };
     style.spacing.interact_size.y = if modern { 32.0 } else { 30.0 };
     let v = &mut style.visuals;
-    v.panel_fill = BG;
-    v.window_fill = PANEL;
-    v.extreme_bg_color = PANEL;
-    v.faint_bg_color = PANEL;
-    v.window_stroke = Stroke::new(1.0_f32, BORDER);
-    let accent = if neo { BLUE } else { GREEN };
+    v.panel_fill = if modern { MODERN_BG } else { BG };
+    v.window_fill = if modern { MODERN_PANEL } else { PANEL };
+    v.extreme_bg_color = if modern { MODERN_PANEL } else { PANEL };
+    v.faint_bg_color = if modern { MODERN_PANEL } else { PANEL };
+    v.window_stroke = Stroke::new(1.0_f32, if modern { MODERN_BORDER } else { BORDER });
+    let accent = if neo {
+        BLUE
+    } else if modern {
+        MINT
+    } else {
+        GREEN
+    };
     let selection = if neo {
         Color32::from_rgb(0x1e, 0x4f, 0x78)
+    } else if modern {
+        Color32::from_rgb(0x1d, 0x4b, 0x46)
     } else {
         SEL
     };
     let status = if neo {
         Color32::from_rgb(0x6f, 0xb7, 0xff)
+    } else if modern {
+        MINT
     } else {
         OK
     };
     v.selection.bg_fill = selection;
     v.selection.stroke = Stroke::new(1.0_f32, status);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    v.widgets.noninteractive.bg_stroke =
+        Stroke::new(1.0_f32, if modern { MODERN_BORDER } else { BORDER });
     let r = CornerRadius::same(if modern { 5 } else { 3 });
     for (w, fill, text) in [
-        (&mut v.widgets.inactive, PANEL2, TEXT),
-        (&mut v.widgets.hovered, BORDER, Color32::WHITE),
+        (
+            &mut v.widgets.inactive,
+            if modern { MODERN_PANEL2 } else { PANEL2 },
+            TEXT,
+        ),
+        (
+            &mut v.widgets.hovered,
+            if modern { MODERN_BORDER } else { BORDER },
+            Color32::WHITE,
+        ),
         (&mut v.widgets.active, selection, Color32::WHITE),
-        (&mut v.widgets.open, PANEL2, TEXT),
+        (
+            &mut v.widgets.open,
+            if modern { MODERN_PANEL2 } else { PANEL2 },
+            TEXT,
+        ),
     ] {
         w.bg_fill = fill;
         w.weak_bg_fill = fill;
         w.corner_radius = r;
         w.fg_stroke = Stroke::new(1.0_f32, text);
     }
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    v.widgets.inactive.bg_stroke =
+        Stroke::new(1.0_f32, if modern { MODERN_BORDER } else { BORDER });
     v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
     ctx.set_style(style);
 }
@@ -390,9 +561,9 @@ fn linux_env_value(value: &str) -> String {
 
 fn card_frame(modern: bool) -> egui::Frame {
     egui::Frame::NONE
-        .fill(PANEL)
+        .fill(if modern { MODERN_PANEL } else { PANEL })
         .stroke(if modern {
-            Stroke::new(1.0_f32, BORDER)
+            Stroke::new(1.0_f32, MODERN_BORDER)
         } else {
             Stroke::NONE
         })
@@ -443,18 +614,39 @@ fn runtime_row(
     acts: &mut Vec<Act>,
 ) {
     let disabled_row = enabled.is_none();
+    let modern = ui.style().visuals.panel_fill == MODERN_BG;
     egui::Frame::NONE
-        .fill(if disabled_row { SIDE } else { PANEL })
+        .fill(if disabled_row {
+            if modern {
+                MODERN_SIDE
+            } else {
+                SIDE
+            }
+        } else if modern {
+            MODERN_PANEL
+        } else {
+            PANEL
+        })
         .stroke(Stroke::new(
             1.0_f32,
             if disabled_row {
-                BORDER.gamma_multiply(0.55)
+                if modern {
+                    MODERN_BORDER.gamma_multiply(0.55)
+                } else {
+                    BORDER.gamma_multiply(0.55)
+                }
+            } else if modern {
+                MODERN_BORDER
             } else {
                 BORDER
             },
         ))
-        .inner_margin(Margin::symmetric(12, 10))
-        .corner_radius(8)
+        .inner_margin(if modern {
+            Margin::symmetric(14, 12)
+        } else {
+            Margin::symmetric(12, 10)
+        })
+        .corner_radius(if modern { 12 } else { 8 })
         .show(ui, |ui| {
             // Keep system/unavailable rows aligned with selectable rows. A
             // disabled checkbox is intentional: it preserves the same left
@@ -547,18 +739,21 @@ fn runtime_card(
 }
 
 fn page_frame(bottom: i8, modern: bool) -> egui::Frame {
-    egui::Frame::NONE.fill(BG).inner_margin(Margin {
-        left: if modern { 32 } else { 36 },
-        right: if modern { 32 } else { 36 },
-        top: if modern { 24 } else { 28 },
-        bottom,
-    })
+    egui::Frame::NONE
+        .fill(if modern { MODERN_BG } else { BG })
+        .inner_margin(Margin {
+            left: if modern { 32 } else { 36 },
+            right: if modern { 32 } else { 36 },
+            top: if modern { 24 } else { 28 },
+            bottom,
+        })
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (tx, rx) = mpsc::channel();
         let cfg = load_config();
+        let achievement_progress = read_achievement_progress(&achievements_progress_path());
         setup_style(&cc.egui_ctx, cfg.neo_enabled, cfg.modern_ui);
         cleanup_partials_for_path(&cfg.versions_path);
         let mut app = App {
@@ -606,6 +801,15 @@ impl App {
             repository_warning: String::new(),
             release_source: String::new(),
             existing_import: None,
+            achievement_progress,
+            achievement_next_scan: Instant::now(),
+            achievement_quiet_until: None,
+            achievement_toast: None,
+            achievement_status: String::new(),
+            achievement_icon_paths: HashMap::new(),
+            achievement_textures: HashMap::new(),
+            fluxer_logo_texture: None,
+            github_logo_texture: None,
         };
         if let Ok(text) = std::fs::read_to_string(releases_cache()) {
             if let Ok(c) = serde_json::from_str::<ReleaseCache>(&text) {
@@ -661,9 +865,311 @@ impl App {
         !(cfg!(windows) && self.is_neo())
     }
 
+    fn achievements_supported(&self) -> bool {
+        !self.is_neo()
+    }
+
+    fn achievement_dll_for(&self, installed: &Installed) -> PathBuf {
+        mods_dir_for(&installed.root_dir).join("achievements.dll")
+    }
+
+    fn achievement_disabled_dll_for(&self, installed: &Installed) -> PathBuf {
+        mods_dir_for(&installed.root_dir).join("achievements.dll.disabled")
+    }
+
+    fn achievements_installed_for(&self, installed: &Installed) -> bool {
+        self.achievement_dll_for(installed).is_file()
+            || self.achievement_disabled_dll_for(installed).is_file()
+    }
+
+    fn achievements_active_for(&self, installed: &Installed) -> bool {
+        self.achievements_supported()
+            && self.cfg.achievements_enabled
+            && self.achievement_dll_for(installed).is_file()
+    }
+
+    fn achievement_icon_path(&mut self, id: u32) -> Option<PathBuf> {
+        if let Some(path) = self.achievement_icon_paths.get(&id) {
+            return path.clone();
+        }
+        let mut directories = vec![
+            achievements_dir().join("pack").join("icons"),
+            achievements_dir().join("icons"),
+        ];
+        // Older Linux achievement installs use LARP_DATA_DIR rather than the
+        // launcher's shared ACH_DIR. Keep their local content pack visible.
+        let legacy_data = data_home().join("larp").join("data").join("achievements");
+        directories.push(legacy_data.join("pack").join("icons"));
+        directories.push(legacy_data.join("icons"));
+        for installed in &self.installed {
+            let mods = mods_dir_for(&installed.root_dir);
+            directories.push(mods.join("achievements").join("icons"));
+            directories.push(mods.join("icons"));
+        }
+        let path = directories.into_iter().find_map(|directory| {
+            ["png", "jpg", "jpeg", "webp", "bmp"]
+                .into_iter()
+                .map(|extension| directory.join(format!("{id}.{extension}")))
+                .find(|candidate| candidate.is_file())
+        });
+        if let Some(path) = &path {
+            self.achievement_icon_paths.insert(id, Some(path.clone()));
+        }
+        path
+    }
+
+    fn achievement_icon_available(&mut self, id: u32) -> bool {
+        self.achievement_icon_path(id).is_some() || achievement_icons::bytes(id).is_some()
+    }
+
+    fn achievement_texture(
+        &mut self,
+        ctx: &egui::Context,
+        id: u32,
+        unlocked: bool,
+    ) -> Option<egui::TextureHandle> {
+        let cache_key = (id, unlocked);
+        if let Some(texture) = self.achievement_textures.get(&cache_key) {
+            return Some(texture.clone());
+        }
+        let bytes = self
+            .achievement_icon_path(id)
+            .and_then(|path| fs::read(path).ok())
+            .or_else(|| achievement_icons::bytes(id).map(ToOwned::to_owned))?;
+        let reader = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        let mut decoded = reader.decode().ok()?.to_rgba8();
+        let (width, height) = (decoded.width(), decoded.height());
+        if width == 0 || height == 0 || width > 2048 || height > 2048 {
+            return None;
+        }
+        if !unlocked {
+            for pixel in decoded.chunks_exact_mut(4) {
+                let gray = (u16::from(pixel[0]) * 299
+                    + u16::from(pixel[1]) * 587
+                    + u16::from(pixel[2]) * 114)
+                    / 1000;
+                let gray = gray as u8;
+                pixel[0] = gray;
+                pixel[1] = gray;
+                pixel[2] = gray;
+            }
+        }
+        let color_image =
+            ColorImage::from_rgba_unmultiplied([width as usize, height as usize], decoded.as_raw());
+        let texture = ctx.load_texture(
+            format!(
+                "achievement-icon-{id}-{}",
+                if unlocked { "color" } else { "grayscale" }
+            ),
+            color_image,
+            egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+        );
+        self.achievement_textures.insert(cache_key, texture.clone());
+        Some(texture)
+    }
+
+    fn install_achievements(&mut self) {
+        if !self.achievements_supported() {
+            self.alert(
+                "Achievements unavailable",
+                "Achievements are available for regular LARP Windows and Linux/Proton builds. LARP Neo is not supported.",
+            );
+            return;
+        }
+        let versions = installed_versions_for_path(false, &self.cfg.versions_path);
+        if versions.is_empty() {
+            self.alert(
+                "No regular LARP versions",
+                "Install or register a regular LARP version before installing achievements.",
+            );
+            return;
+        }
+        let mut installed_count = 0usize;
+        let mut errors = Vec::new();
+        for installed in versions {
+            let mods = mods_dir_for(&installed.root_dir);
+            if let Err(error) = fs::create_dir_all(&mods) {
+                errors.push(format!("{}: {error}", installed.meta.tag));
+                continue;
+            }
+            let target = self.achievement_dll_for(&installed);
+            if target.is_file() {
+                let backup_dir = mods.join(".larp-launcher-backup");
+                let _ = fs::create_dir_all(&backup_dir);
+                let backup = backup_dir.join(format!("achievements.dll.{}.bak", now_secs()));
+                let _ = fs::copy(&target, backup);
+            }
+            let disabled = mods.join("achievements.dll.disabled");
+            if disabled.is_file() {
+                let _ = fs::remove_file(disabled);
+            }
+            let result = fs::write(&target, BUNDLED_ACHIEVEMENTS_DLL);
+            match result {
+                Ok(_) => installed_count += 1,
+                Err(error) => errors.push(format!("{}: {error}", installed.meta.tag)),
+            }
+        }
+        self.sync_achievements_state();
+        let source_name = "the bundled achievements.dll";
+        self.achievement_status =
+            format!("Installed {source_name} for {installed_count} regular LARP version(s).");
+        self.log_line(&format!(
+            "[launcher] Installed {source_name} for {installed_count} regular LARP version(s).\n"
+        ));
+        if errors.is_empty() {
+            self.alert(
+                "Achievements installed",
+                format!(
+                    "Installed {source_name} for {installed_count} version(s).\n\nAll versions use the shared progress folder:\n{}",
+                    achievements_dir().display()
+                ),
+            );
+        } else {
+            self.alert(
+                "Achievements partly installed",
+                format!(
+                    "Installed for {installed_count} version(s), but some versions failed:\n{}",
+                    errors.join("\n")
+                ),
+            );
+        }
+    }
+
+    /// The managed DLL must not remain loadable when the Achievements toggle
+    /// is off, even if the user has enabled other mods. Rename it to a
+    /// reversible `.disabled` name at launch time instead of relying on the
+    /// global LARP_NO_MODS switch.
+    fn sync_achievements_state(&mut self) {
+        if !self.achievements_supported() {
+            return;
+        }
+        let enabled = self.cfg.achievements_enabled;
+        let mut errors = Vec::new();
+        for installed in &self.installed {
+            let active = self.achievement_dll_for(installed);
+            let disabled = self.achievement_disabled_dll_for(installed);
+            let result = if enabled && !active.exists() && disabled.exists() {
+                fs::rename(disabled, active)
+            } else if !enabled && active.exists() && !disabled.exists() {
+                fs::rename(active, disabled)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result {
+                errors.push(format!(
+                    "[launcher] Could not sync achievements.dll for {}: {error}\n",
+                    installed.meta.tag
+                ));
+            }
+        }
+        for error in errors {
+            self.log_line(&error);
+        }
+    }
+
+    fn open_achievements_dir(&mut self) {
+        self.open_dir(achievements_dir());
+    }
+
+    fn begin_achievement_session(&mut self) {
+        self.achievement_progress = read_achievement_progress(&achievements_progress_path());
+        self.achievement_quiet_until = Some(Instant::now() + Duration::from_secs(10));
+    }
+
+    fn poll_achievements(&mut self) {
+        if !self.achievements_supported() {
+            return;
+        }
+        if !self.cfg.achievements_enabled {
+            self.achievement_progress = read_achievement_progress(&achievements_progress_path());
+            return;
+        }
+        if Instant::now() < self.achievement_next_scan {
+            return;
+        }
+        self.achievement_next_scan = Instant::now() + Duration::from_millis(400);
+        let current = read_achievement_progress(&achievements_progress_path());
+        if let Some(until) = self.achievement_quiet_until {
+            self.achievement_progress = current;
+            if Instant::now() >= until {
+                self.achievement_quiet_until = None;
+            }
+            return;
+        }
+        let unlocked = current.iter().find_map(|(id, entry)| {
+            let before = self
+                .achievement_progress
+                .get(id)
+                .copied()
+                .unwrap_or_default();
+            (entry.percent >= 100 && before.percent < 100).then_some(*id)
+        });
+        self.achievement_progress = current;
+        if let Some(id) = unlocked {
+            self.achievement_toast = Some(AchievementToast {
+                id,
+                until: Instant::now() + Duration::from_secs(7),
+            });
+        }
+    }
+
+    fn achievement_toast_ui(&mut self, ctx: &egui::Context) {
+        let Some((id, until)) = self
+            .achievement_toast
+            .as_ref()
+            .map(|toast| (toast.id, toast.until))
+        else {
+            return;
+        };
+        if Instant::now() >= until {
+            self.achievement_toast = None;
+            return;
+        }
+        let definition = achievements::definition(id);
+        let icon = self.achievement_texture(ctx, id, true);
+        egui::Area::new(egui::Id::new("achievement_unlock_toast"))
+            .anchor(Align2::RIGHT_TOP, egui::vec2(-24.0, 24.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.0_f32, WARN))
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .corner_radius(8)
+                    .show(ui, |ui| {
+                        ui.set_min_width(330.0);
+                        ui.horizontal(|ui| {
+                            show_achievement_icon(ui, icon, 48.0, true);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Achievement unlocked").strong().color(WARN),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        definition.map(|item| item.name).unwrap_or("Achievement"),
+                                    )
+                                    .strong(),
+                                );
+                                if let Some(definition) = definition {
+                                    ui.label(muted(definition.description));
+                                    ui.label(muted(format!("{}G", definition.gamerscore)));
+                                } else {
+                                    ui.label(muted(format!("Achievement {id}")));
+                                }
+                            });
+                        });
+                    });
+            });
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
     fn accent(&self) -> Color32 {
         if self.is_neo() {
             BLUE
+        } else if self.cfg.modern_ui {
+            MINT
         } else {
             GREEN
         }
@@ -1201,6 +1707,39 @@ impl App {
         self.releases.iter().find(|r| r.tag == tag)
     }
 
+    fn session_play_seconds(&self, tag: &str) -> u64 {
+        self.running
+            .as_ref()
+            .filter(|running| running.kind == Kind::Play && running.tag == tag)
+            .map(|running| running.started.elapsed().as_secs())
+            .unwrap_or(0)
+    }
+
+    fn installed_play_seconds(&self, installed: &Installed) -> u64 {
+        installed
+            .meta
+            .play_seconds
+            .saturating_add(self.session_play_seconds(&installed.meta.tag))
+    }
+
+    fn total_play_seconds(&self) -> u64 {
+        let current = self
+            .installed
+            .iter()
+            .map(|installed| self.installed_play_seconds(installed))
+            .fold(0, u64::saturating_add);
+        if !cfg!(windows) {
+            return current;
+        }
+        let other_channel = installed_versions_for_path(!self.is_neo(), &self.cfg.versions_path);
+        current.saturating_add(
+            other_channel
+                .iter()
+                .map(|installed| installed.meta.play_seconds)
+                .fold(0, u64::saturating_add),
+        )
+    }
+
     fn installed_by_tag(&self, tag: &str) -> Option<&Installed> {
         self.installed.iter().find(|i| i.meta.tag == tag)
     }
@@ -1254,6 +1793,13 @@ impl App {
         let Some(name) = source.file_name() else {
             return;
         };
+        if is_managed_achievement_name(&name.to_string_lossy()) {
+            self.alert(
+                "Managed integration",
+                "Use the Achievements tab to install or enable achievements.dll. It is hidden from the normal Mods list.",
+            );
+            return;
+        }
         let target_dir = mods_dir_for(&inst.root_dir);
         let target = target_dir.join(name);
         if source.canonicalize().ok() == target.canonicalize().ok() {
@@ -1291,6 +1837,17 @@ impl App {
             self.alert(
                 "Launcher is busy",
                 "Stop the game and wait for any install to finish before changing mods.",
+            );
+            return;
+        }
+        if path
+            .file_name()
+            .map(|name| is_managed_achievement_name(&name.to_string_lossy()))
+            .unwrap_or(false)
+        {
+            self.alert(
+                "Managed integration",
+                "Use the Achievements tab to enable or disable achievements.dll.",
             );
             return;
         }
@@ -1358,6 +1915,17 @@ impl App {
             self.alert(
                 "Launcher is busy",
                 "Stop the game and wait for any install to finish before changing mods.",
+            );
+            return;
+        }
+        if path
+            .file_name()
+            .map(|name| is_managed_achievement_name(&name.to_string_lossy()))
+            .unwrap_or(false)
+        {
+            self.alert(
+                "Managed integration",
+                "Use the Achievements tab to manage achievements.dll. It is kept separate from user mods.",
             );
             return;
         }
@@ -1549,6 +2117,7 @@ impl App {
             package: "User-managed installation".into(),
             installed_at: now_secs(),
             last_used: 0,
+            play_seconds: 0,
             size: dir_size(&info.root_dir),
             external_path: info.root_dir.to_string_lossy().into_owned(),
         };
@@ -1764,6 +2333,30 @@ impl App {
                 };
                 self.log_line(&format!("[launcher] {what} finished with {how}.\n"));
                 if r.kind == Kind::Play {
+                    let played = r.started.elapsed().as_secs();
+                    if let Some(installed) = self.installed_by_tag(&r.tag).cloned() {
+                        match record_playtime(&installed, played) {
+                            Ok(total) => {
+                                if let Some(current) = self
+                                    .installed
+                                    .iter_mut()
+                                    .find(|installed| installed.meta.tag == r.tag)
+                                {
+                                    current.meta.play_seconds = total;
+                                }
+                                self.log_line(&format!(
+                                    "[launcher] Recorded {} of playtime for {} (total {}).\n",
+                                    fmt_playtime(played),
+                                    r.tag,
+                                    fmt_playtime(total)
+                                ));
+                            }
+                            Err(error) => self.log_line(&format!(
+                                "[launcher] Could not record playtime for {}: {error}\n",
+                                r.tag
+                            )),
+                        }
+                    }
                     self.play_status = match code {
                         Some(0) => "Game closed".into(),
                         Some(78) => {
@@ -2244,6 +2837,7 @@ impl App {
         if !self.repair_amd_linux_game_settings() {
             return None;
         }
+        self.sync_achievements_state();
         let (mut env, errors) = build_env(&self.cfg);
         if !errors.is_empty() {
             self.page = Page::Settings;
@@ -2272,11 +2866,20 @@ impl App {
         } else {
             self.cfg.mods_version.trim()
         };
+        let achievements_active = self.achievements_active_for(&inst);
         let mods_active =
-            self.mods_supported() && self.cfg.mods_enabled && mods_target == inst.meta.tag;
+            (self.mods_supported() && self.cfg.mods_enabled && mods_target == inst.meta.tag)
+                || achievements_active;
         env.retain(|(key, _)| key != "LARP_NO_MODS");
         if !mods_active {
             env.push(("LARP_NO_MODS".into(), "1".into()));
+        }
+        env.retain(|(key, _)| key != "ACH_DIR");
+        if achievements_active {
+            env.push((
+                "ACH_DIR".into(),
+                achievements_dir().to_string_lossy().into_owned(),
+            ));
         }
         if cfg!(windows) {
             return Some((inst, env));
@@ -2331,6 +2934,10 @@ impl App {
         let Some((inst, env)) = self.prepare(true) else {
             return;
         };
+        let achievements_active = self.achievements_active_for(&inst);
+        if achievements_active {
+            self.begin_achievement_session();
+        }
         if let Err(error) = mark_version_used(&inst) {
             self.log_line(&format!(
                 "[launcher] Could not record last-used time for {}: {error}\n",
@@ -2534,6 +3141,7 @@ impl App {
             pid,
             kind,
             tag: tag.to_string(),
+            started: Instant::now(),
             stop_at: stop_at.clone(),
         });
 
@@ -2965,6 +3573,8 @@ impl App {
             Act::ToggleMod(path) => self.toggle_mod(&path),
             Act::RemoveMod(path) => self.remove_mod(&path),
             Act::OpenMods => self.open_mods_folder(),
+            Act::InstallAchievements => self.install_achievements(),
+            Act::OpenAchievementsDir => self.open_achievements_dir(),
             Act::OpenUrl(url) => {
                 open_with_xdg(&url);
             }
@@ -2992,10 +3602,13 @@ impl App {
 
     fn sidebar(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         egui::SidePanel::left("side")
-            .exact_width(220.0)
+            .exact_width(if self.cfg.modern_ui { 244.0 } else { 220.0 })
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(SIDE).stroke(Stroke::new(1.0_f32, BORDER)))
+            .frame(egui::Frame::NONE.fill(if self.cfg.modern_ui { MODERN_SIDE } else { SIDE }).stroke(Stroke::new(
+                1.0_f32,
+                if self.cfg.modern_ui { MODERN_BORDER } else { BORDER },
+            )))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.add_space(16.0);
@@ -3020,7 +3633,7 @@ impl App {
                     });
                     });
                 ui.add_space(18.0);
-                ui.label(muted("NAVIGATION").strong());
+                ui.label(muted(if self.cfg.modern_ui { "WORKSPACE" } else { "NAVIGATION" }).strong());
                 ui.add_space(6.0);
                 for (page, label) in [
                     (Page::Play, "Play"),
@@ -3028,30 +3641,48 @@ impl App {
                     (Page::Saves, "Saves"),
                     (Page::Runtimes, "Runtimes"),
                     (Page::Mods, "Mods"),
+                    (Page::Achievements, "Achievements"),
                     (Page::Settings, "Settings"),
-                    (Page::GameSettings, "Game settings"),
                     (Page::Logs, "Logs"),
+                    (Page::Info, "Info"),
                 ] {
-                    let active = self.page == page;
-                    let selectable = page != Page::Mods || self.mods_supported();
-                    let (rect, resp) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
+                    let active = self.page == page
+                        || (page == Page::Settings && self.page == Page::GameSettings);
+                    let selectable = match page {
+                        Page::Mods => self.mods_supported(),
+                        Page::Achievements => self.achievements_supported(),
+                        _ => true,
+                    };
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), if self.cfg.modern_ui { 48.0 } else { 44.0 }),
+                        Sense::click(),
+                    );
                     if active || (selectable && resp.hovered()) {
                         ui.painter().rect_filled(
                             rect,
-                            CornerRadius::same(6),
+                            CornerRadius::same(if self.cfg.modern_ui { 10 } else { 6 }),
                             if active {
-                                if selectable { PANEL } else { PANEL.gamma_multiply(0.65) }
+                                if selectable {
+                                    if self.cfg.modern_ui { MODERN_PANEL2 } else { PANEL }
+                                } else if self.cfg.modern_ui {
+                                    MODERN_PANEL2.gamma_multiply(0.65)
+                                } else {
+                                    PANEL.gamma_multiply(0.65)
+                                }
                             } else {
-                                Color32::from_rgb(0x22, 0x23, 0x25)
+                                if self.cfg.modern_ui {
+                                    Color32::from_rgb(0x16, 0x25, 0x2d)
+                                } else {
+                                    Color32::from_rgb(0x22, 0x23, 0x25)
+                                }
                             },
                         );
                     }
                     if active && selectable {
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(
-                                rect.min + Vec2::new(2.0, 5.0),
-                                Vec2::new(4.0, rect.height() - 10.0),
+                                rect.min + Vec2::new(2.0, if self.cfg.modern_ui { 7.0 } else { 5.0 }),
+                                Vec2::new(4.0, rect.height() - if self.cfg.modern_ui { 14.0 } else { 10.0 }),
                             ),
                             CornerRadius::same(2),
                             self.accent(),
@@ -3061,7 +3692,7 @@ impl App {
                         egui::pos2(rect.min.x + 16.0, rect.center().y),
                         Align2::LEFT_CENTER,
                         label,
-                        FontId::proportional(16.0),
+                        FontId::proportional(if self.cfg.modern_ui { 15.5 } else { 16.0 }),
                         if !selectable {
                             MUTED.gamma_multiply(0.55)
                         } else if active || resp.hovered() {
@@ -3077,6 +3708,8 @@ impl App {
                     });
                     let resp = if selectable {
                         resp
+                    } else if page == Page::Achievements {
+                        resp.on_hover_text("Achievements are available for regular LARP Windows and Linux/Proton builds, but not Neo.")
                     } else {
                         resp.on_hover_text("Mods are disabled for Windows Neo builds.")
                     };
@@ -3086,24 +3719,46 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     egui::Frame::NONE
-                        .inner_margin(Margin::symmetric(8, 6))
+                        .fill(if self.cfg.modern_ui {
+                            MODERN_PANEL.gamma_multiply(0.78)
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(if self.cfg.modern_ui {
+                            Stroke::new(1.0_f32, MODERN_BORDER)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .inner_margin(if self.cfg.modern_ui {
+                            Margin::symmetric(10, 8)
+                        } else {
+                            Margin::symmetric(8, 6)
+                        })
+                        .corner_radius(if self.cfg.modern_ui { 12 } else { 0 })
                         .show(ui, |ui| {
-                        ui.label(muted("BUILD CHANNEL").strong());
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                        let before = self.cfg.neo_enabled;
-                        ui.add_enabled_ui(cfg!(windows), |ui| {
-                            ui.horizontal(|ui| {
-                                ui.selectable_value(&mut self.cfg.neo_enabled, false, "Normal");
-                                ui.selectable_value(&mut self.cfg.neo_enabled, true, "Neo");
+                        ui.set_width(ui.available_width());
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.label(if self.cfg.modern_ui {
+                                RichText::new("BUILD CHANNEL").color(MINT).strong()
+                            } else {
+                                muted("BUILD CHANNEL").strong()
                             });
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            let before = self.cfg.neo_enabled;
+                            ui.add_enabled_ui(cfg!(windows), |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.selectable_value(&mut self.cfg.neo_enabled, false, "Normal");
+                                    ui.selectable_value(&mut self.cfg.neo_enabled, true, "Neo");
+                                });
+                            });
+                            if before != self.cfg.neo_enabled {
+                                acts.push(Act::SetNeo(self.cfg.neo_enabled));
+                            }
+                            ui.add_space(4.0);
+                            ui.label(muted(format!("{} · GPU: {}", platform_label(), self.gpu.vendor)));
                         });
-                        if before != self.cfg.neo_enabled {
-                            acts.push(Act::SetNeo(self.cfg.neo_enabled));
-                        }
-                        ui.add_space(4.0);
-                        ui.label(muted(format!("{} · GPU: {}", platform_label(), self.gpu.vendor)));
                     });
                     if !self.umu_found {
                         ui.add_space(6.0);
@@ -3133,8 +3788,19 @@ impl App {
             .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(PANEL)
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
+                    .fill(if self.cfg.modern_ui {
+                        MODERN_PANEL
+                    } else {
+                        PANEL
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if self.cfg.modern_ui {
+                            MODERN_BORDER
+                        } else {
+                            BORDER
+                        },
+                    )),
             )
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
@@ -3207,6 +3873,7 @@ impl App {
                         .max_rect(center)
                         .layout(egui::Layout::top_down(egui::Align::Center)),
                     |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
                         let (text, fill) = if running_play {
                             ("Stop", RED)
                         } else if busy_setup {
@@ -3226,6 +3893,14 @@ impl App {
                             acts.push(Act::Play);
                         }
                         ui.label(muted(self.play_status.clone()));
+                        ui.label(
+                            RichText::new(format!(
+                                "Total playtime: {}",
+                                fmt_playtime(self.total_play_seconds())
+                            ))
+                            .size(11.5)
+                            .color(MUTED),
+                        );
                     },
                 );
 
@@ -3298,10 +3973,14 @@ impl App {
                     && self.job.is_none();
                 if let Some((version, release_url)) = update_notice {
                     egui::Frame::NONE
-                        .fill(Color32::from_rgb(0x4a, 0x3d, 0x20))
+                        .fill(if self.cfg.modern_ui {
+                            Color32::from_rgb(0x3a, 0x32, 0x20)
+                        } else {
+                            Color32::from_rgb(0x4a, 0x3d, 0x20)
+                        })
                         .stroke(Stroke::new(1.0_f32, WARN))
-                        .inner_margin(12)
-                        .corner_radius(8)
+                        .inner_margin(if self.cfg.modern_ui { 14 } else { 12 })
+                        .corner_radius(if self.cfg.modern_ui { 12 } else { 8 })
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
@@ -3324,6 +4003,13 @@ impl App {
                             });
                         });
                     ui.add_space(10.0);
+                }
+                if self.cfg.modern_ui {
+                    self.modern_play_banner(
+                        ui,
+                        self.installed_by_tag(&self.cfg.selected_version).is_some(),
+                    );
+                    ui.add_space(12.0);
                 }
                 let sel = self
                     .installed_by_tag(&self.cfg.selected_version)
@@ -3461,10 +4147,21 @@ impl App {
                 }
                 let h = (ui.available_height() - 28.0).max(60.0);
                 egui::Frame::NONE
-                    .fill(PANEL)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .inner_margin(14)
-                    .corner_radius(8)
+                    .fill(if self.cfg.modern_ui {
+                        MODERN_PANEL
+                    } else {
+                        PANEL
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if self.cfg.modern_ui {
+                            MODERN_BORDER
+                        } else {
+                            BORDER
+                        },
+                    ))
+                    .inner_margin(if self.cfg.modern_ui { 16 } else { 14 })
+                    .corner_radius(if self.cfg.modern_ui { 12 } else { 8 })
                     .show(ui, |ui| {
                         ui.set_min_size(Vec2::new(ui.available_width(), h));
                         egui::ScrollArea::vertical()
@@ -3690,7 +4387,7 @@ impl App {
                     ui.label(muted("Choose a release above and press Install. Your saves and launcher settings stay separate from the version files."));
                 });
             }
-            let rows: Vec<(String, String, String, String, Option<u64>, u64, bool, bool, bool)> = self
+            let rows: Vec<(String, String, String, String, Option<u64>, u64, u64, bool, bool, bool)> = self
                 .installed
                 .iter()
                 .map(|i| {
@@ -3713,6 +4410,7 @@ impl App {
                         fmt_date(&i.meta.published),
                         from,
                         self.installed_size(i),
+                        self.installed_play_seconds(i),
                         i.meta.last_used,
                         i.meta.prerelease,
                         external,
@@ -3727,12 +4425,19 @@ impl App {
                 .max_height(ui.available_height())
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                for (tag, name, date, from, size, last_used, is_test, external, has_url) in rows {
+                for (tag, name, date, from, size, play_seconds, last_used, is_test, external, has_url) in rows {
                     egui::Frame::NONE
-                        .fill(PANEL)
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .inner_margin(Margin::symmetric(14, 10))
-                        .corner_radius(8)
+                        .fill(if self.cfg.modern_ui { MODERN_PANEL } else { PANEL })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if self.cfg.modern_ui { MODERN_BORDER } else { BORDER },
+                        ))
+                        .inner_margin(if self.cfg.modern_ui {
+                            Margin::symmetric(16, 12)
+                        } else {
+                            Margin::symmetric(14, 10)
+                        })
+                        .corner_radius(if self.cfg.modern_ui { 12 } else { 8 })
                         .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -3757,8 +4462,9 @@ impl App {
                         }
                         ui.label(muted(line));
                         ui.label(muted(format!(
-                            "Installed size: {} • Last used: {}",
+                            "Installed size: {} • Playtime: {} • Last used: {}",
                             size.map(fmt_size).unwrap_or_else(|| "calculating…".into()),
+                            fmt_playtime(play_seconds),
                             fmt_timestamp(last_used)
                         )));
                         ui.add_space(4.0);
@@ -3906,10 +4612,17 @@ impl App {
                             let size = self.installed_size(&installed_version);
 
                             egui::Frame::NONE
-                                .fill(PANEL)
-                                .stroke(Stroke::new(1.0_f32, BORDER))
-                                .inner_margin(Margin::symmetric(14, 10))
-                                .corner_radius(8)
+                                .fill(if self.cfg.modern_ui { MODERN_PANEL } else { PANEL })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if self.cfg.modern_ui { MODERN_BORDER } else { BORDER },
+                                ))
+                                .inner_margin(if self.cfg.modern_ui {
+                                    Margin::symmetric(16, 12)
+                                } else {
+                                    Margin::symmetric(14, 10)
+                                })
+                                .corner_radius(if self.cfg.modern_ui { 12 } else { 8 })
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
@@ -3951,10 +4664,17 @@ impl App {
                                     for snapshot in snapshots {
                                         let label = format!("Save — {}", fmt_timestamp(snapshot.created));
                                         egui::Frame::NONE
-                                            .fill(PANEL2)
-                                            .stroke(Stroke::new(1.0_f32, BORDER))
-                                            .inner_margin(Margin::symmetric(10, 7))
-                                            .corner_radius(6)
+                                            .fill(if self.cfg.modern_ui { MODERN_PANEL2 } else { PANEL2 })
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                if self.cfg.modern_ui { MODERN_BORDER } else { BORDER },
+                                            ))
+                                            .inner_margin(if self.cfg.modern_ui {
+                                                Margin::symmetric(12, 9)
+                                            } else {
+                                                Margin::symmetric(10, 7)
+                                            })
+                                            .corner_radius(if self.cfg.modern_ui { 10 } else { 6 })
                                             .show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
                                                 ui.horizontal(|ui| {
@@ -4068,7 +4788,12 @@ impl App {
             .cloned();
         let mods = target
             .as_ref()
-            .map(|installed| list_mod_files(&installed.root_dir))
+            .map(|installed| {
+                list_mod_files(&installed.root_dir)
+                    .into_iter()
+                    .filter(|mod_file| !is_managed_achievement_name(&mod_file.name))
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         let idle = self.running.is_none() && self.job.is_none();
 
@@ -4187,10 +4912,17 @@ impl App {
                         } else {
                             for mod_file in &mods {
                                 egui::Frame::NONE
-                                    .fill(PANEL)
-                                    .stroke(Stroke::new(1.0_f32, BORDER))
-                                    .inner_margin(Margin::symmetric(12, 10))
-                                    .corner_radius(8)
+                                    .fill(if self.cfg.modern_ui { MODERN_PANEL } else { PANEL })
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if self.cfg.modern_ui { MODERN_BORDER } else { BORDER },
+                                    ))
+                                    .inner_margin(if self.cfg.modern_ui {
+                                        Margin::symmetric(14, 12)
+                                    } else {
+                                        Margin::symmetric(12, 10)
+                                    })
+                                    .corner_radius(if self.cfg.modern_ui { 12 } else { 8 })
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
@@ -4260,19 +4992,448 @@ impl App {
         }
     }
 
+    fn achievement_card(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        definition: &'static achievements::Definition,
+        icon_size: f32,
+    ) {
+        let progress = self
+            .achievement_progress
+            .get(&definition.id)
+            .copied()
+            .unwrap_or_default();
+        let unlocked = progress.percent >= 100;
+        let hidden_locked = definition.hidden && !unlocked;
+        let icon = if hidden_locked {
+            None
+        } else {
+            self.achievement_texture(ctx, definition.id, unlocked)
+        };
+
+        egui::Frame::NONE
+            .fill(if unlocked {
+                if self.cfg.modern_ui {
+                    MODERN_PANEL
+                } else {
+                    PANEL
+                }
+            } else if self.cfg.modern_ui {
+                MODERN_SIDE
+            } else {
+                SIDE
+            })
+            .stroke(Stroke::new(
+                1.0_f32,
+                if self.cfg.modern_ui {
+                    MODERN_BORDER
+                } else {
+                    BORDER
+                },
+            ))
+            .inner_margin(if self.cfg.modern_ui {
+                Margin::symmetric(14, 11)
+            } else {
+                Margin::symmetric(12, 9)
+            })
+            .corner_radius(if self.cfg.modern_ui { 12 } else { 8 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if hidden_locked {
+                        achievement_lock(ui, icon_size);
+                    } else {
+                        show_achievement_icon(ui, icon, icon_size, unlocked);
+                    }
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(if hidden_locked {
+                                    "Hidden achievement"
+                                } else {
+                                    definition.name
+                                })
+                                .strong(),
+                            );
+                            badge(
+                                ui,
+                                if unlocked { "UNLOCKED" } else { "LOCKED" },
+                                if unlocked { OK } else { MUTED },
+                            );
+                            ui.label(muted(format!("{}G", definition.gamerscore)));
+                        });
+                        ui.label(muted(if hidden_locked {
+                            "Unlock this achievement to reveal its details."
+                        } else {
+                            definition.description
+                        }));
+                        ui.add(
+                            egui::ProgressBar::new(f32::from(progress.percent) / 100.0)
+                                .desired_width(ui.available_width())
+                                .text(format!("{}%", progress.percent))
+                                .fill(if unlocked { self.accent() } else { BORDER }),
+                        );
+                        if unlocked && progress.unlocked_at > 0 {
+                            ui.label(muted(format!(
+                                "Detected {}",
+                                fmt_timestamp(progress.unlocked_at)
+                            )));
+                        }
+                    });
+                });
+            });
+        ui.add_space(7.0);
+    }
+
+    fn page_achievements(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let installed = self.installed.clone();
+        let idle = self.running.is_none() && self.job.is_none();
+        let installed_dlls = installed
+            .iter()
+            .filter(|version| self.achievements_installed_for(version))
+            .count();
+        let unlocked = achievements::DEFINITIONS
+            .iter()
+            .filter(|definition| {
+                self.achievement_progress
+                    .get(&definition.id)
+                    .is_some_and(|entry| entry.percent >= 100)
+            })
+            .count();
+        let gamerscore: u32 = achievements::DEFINITIONS
+            .iter()
+            .filter(|definition| {
+                self.achievement_progress
+                    .get(&definition.id)
+                    .is_some_and(|entry| entry.percent >= 100)
+            })
+            .map(|definition| u32::from(definition.gamerscore))
+            .sum();
+        let aggregate_unlocked = achievements::DEFINITIONS.iter().all(|definition| {
+            self.achievement_progress
+                .get(&definition.id)
+                .is_some_and(|entry| entry.percent >= 100)
+        });
+        let artwork_available = achievements::DEFINITIONS
+            .iter()
+            .any(|definition| self.achievement_icon_available(definition.id));
+
+        egui::CentralPanel::default()
+            .frame(page_frame(18, self.cfg.modern_ui))
+            .show(ctx, |ui| {
+                page_heading(
+                    ui,
+                    "Achievements",
+                    "Track one shared achievement pool across every regular LARP version.",
+                    self.accent(),
+                    self.cfg.modern_ui,
+                );
+                if !self.achievements_supported() {
+                    card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Achievements are unavailable for this build")
+                                .size(18.0)
+                                .strong()
+                                .color(MUTED),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(muted(
+                            "Achievements are available for regular LARP Windows and Linux/Proton builds. LARP Neo is not supported.",
+                        ));
+                    });
+                    return;
+                }
+
+                egui::ScrollArea::vertical()
+                    .id_salt("achievements_page_scroll")
+                    .max_height(ui.available_height())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        card_frame(self.cfg.modern_ui).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                achievement_medal(ui, 48.0, unlocked > 0);
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new("LARP Achievements").size(18.0).strong());
+                                    ui.label(muted(format!(
+                                        "{unlocked}/{} unlocked • {gamerscore}G earned",
+                                        achievements::DEFINITIONS.len()
+                                    )));
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        badge(
+                                            ui,
+                                            if self.cfg.achievements_enabled {
+                                                "ENABLED"
+                                            } else {
+                                                "DISABLED"
+                                            },
+                                            if self.cfg.achievements_enabled { OK } else { MUTED },
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(8.0);
+                            ui.checkbox(
+                                &mut self.cfg.achievements_enabled,
+                                "Enable achievements when launching regular LARP",
+                            );
+                            ui.label(muted(
+                                "The launcher sets ACH_DIR to the same folder for every version, so progress is never tied to a single build.",
+                            ));
+                            ui.label(muted(format!(
+                                "Shared progress folder: {}",
+                                achievements_dir().display()
+                            )));
+                            ui.label(muted(
+                                "Bundled achievement artwork is included; a local achievements/icons/<id> pack can override it.",
+                            ));
+                            if artwork_available {
+                                ui.label(muted(
+                                    format!(
+                                        "{} bundled matching achievement images are available, and local artwork packs take priority.",
+                                        achievement_icons::BUNDLED_ICON_COUNT
+                                    ),
+                                ));
+                            } else {
+                                ui.label(
+                                    RichText::new(
+                                        "No achievement artwork pack was found. The DLL currently has no local icon files, so the launcher is using medal fallbacks.",
+                                    )
+                                    .color(WARN),
+                                );
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        idle && !installed.is_empty(),
+                                        egui::Button::new("Install/update achievements.dll"),
+                                    )
+                                    .clicked()
+                                {
+                                    acts.push(Act::InstallAchievements);
+                                }
+                                if button(ui, "Open achievement data").clicked() {
+                                    acts.push(Act::OpenAchievementsDir);
+                                }
+                            });
+                            ui.label(muted(
+                                "The launcher includes and manages the regular-LARP achievements.dll.",
+                            ));
+                            if installed_dlls < installed.len() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Installed for {installed_dlls}/{} version(s). Install/update it after adding a new version.",
+                                        installed.len()
+                                    ))
+                                    .color(WARN),
+                                );
+                            } else if !installed.is_empty() {
+                                ui.label(muted(format!(
+                                    "Installed for all {} regular LARP version(s).",
+                                    installed.len()
+                                )));
+                            }
+                            if !self.achievement_status.is_empty() {
+                                ui.label(muted(self.achievement_status.clone()));
+                            }
+                        });
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.heading("Achievement list");
+                            ui.label(muted("Progress is read from the shared DLL store."));
+                        });
+                        ui.add_space(5.0);
+                        for definition in achievements::DEFINITIONS
+                            .iter()
+                            .filter(|definition| !definition.hidden)
+                        {
+                            self.achievement_card(ctx, ui, definition, 56.0);
+                        }
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            ui.heading("Hidden achievements");
+                            ui.label(muted(
+                                "Hidden achievements stay locked until they are unlocked.",
+                            ));
+                        });
+                        ui.add_space(5.0);
+                        for definition in achievements::DEFINITIONS
+                            .iter()
+                            .filter(|definition| definition.hidden)
+                        {
+                            self.achievement_card(ctx, ui, definition, 56.0);
+                        }
+                        let aggregate_icon =
+                            self.achievement_texture(ctx, achievements::AGGREGATE_ID, aggregate_unlocked);
+                        egui::Frame::NONE
+                            .fill(if aggregate_unlocked {
+                                if self.cfg.modern_ui { MODERN_PANEL } else { PANEL }
+                            } else if self.cfg.modern_ui {
+                                MODERN_SIDE
+                            } else {
+                                SIDE
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if self.cfg.modern_ui { MODERN_BORDER } else { BORDER },
+                            ))
+                            .inner_margin(if self.cfg.modern_ui {
+                                Margin::symmetric(14, 11)
+                            } else {
+                                Margin::symmetric(12, 9)
+                            })
+                            .corner_radius(if self.cfg.modern_ui { 12 } else { 8 })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    show_achievement_icon(
+                                        ui,
+                                        aggregate_icon,
+                                        56.0,
+                                        aggregate_unlocked,
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(achievements::AGGREGATE.name)
+                                                    .strong(),
+                                            );
+                                            badge(
+                                                ui,
+                                                if aggregate_unlocked {
+                                                    "UNLOCKED"
+                                                } else {
+                                                    "LOCKED"
+                                                },
+                                                if aggregate_unlocked { OK } else { MUTED },
+                                            );
+                                            ui.label(muted("0G"));
+                                        });
+                                        ui.label(muted(achievements::AGGREGATE.description));
+                                        ui.label(muted(if aggregate_unlocked {
+                                            "All 54 title achievements are complete."
+                                        } else {
+                                            "Unlock all 54 title achievements to complete this row."
+                                        }));
+                                    });
+                                });
+                            });
+                        ui.add_space(7.0);
+                        let unknown: Vec<(u32, AchievementProgress)> = self
+                            .achievement_progress
+                            .iter()
+                            .filter(|(id, _)| achievements::definition(**id).is_none())
+                            .map(|(id, progress)| (*id, *progress))
+                            .collect();
+                        for (id, progress) in unknown {
+                            let icon = self.achievement_texture(ctx, id, progress.percent >= 100);
+                            egui::Frame::NONE
+                                .fill(if self.cfg.modern_ui { MODERN_PANEL } else { PANEL })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if self.cfg.modern_ui { MODERN_BORDER } else { BORDER },
+                                ))
+                                .inner_margin(if self.cfg.modern_ui {
+                                    Margin::symmetric(14, 11)
+                                } else {
+                                    Margin::symmetric(12, 9)
+                                })
+                                .corner_radius(if self.cfg.modern_ui { 12 } else { 8 })
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        show_achievement_icon(
+                                            ui,
+                                            icon,
+                                            56.0,
+                                            progress.percent >= 100,
+                                        );
+                                        ui.vertical(|ui| {
+                                            ui.label(RichText::new(format!("Achievement {id}")).strong());
+                                            ui.label(muted("Reported by the game; launcher metadata is not available yet."));
+                                            ui.label(muted(format!("{}%", progress.percent)));
+                                        });
+                                    });
+                                });
+                            ui.add_space(7.0);
+                        }
+                        ui.label(muted(
+                            "Achievement names and numeric mappings are community metadata. The launcher preserves unknown reports instead of discarding them.",
+                        ));
+                    });
+            });
+    }
+
+    fn settings_tabs(ui: &mut egui::Ui, acts: &mut Vec<Act>, game_selected: bool) {
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(!game_selected, RichText::new("Launcher").strong())
+                .clicked()
+                && game_selected
+            {
+                acts.push(Act::Goto(Page::Settings));
+            }
+            if ui
+                .selectable_label(game_selected, RichText::new("Game").strong())
+                .clicked()
+                && !game_selected
+            {
+                acts.push(Act::Goto(Page::GameSettings));
+            }
+        });
+    }
+
+    fn settings_heading(
+        ui: &mut egui::Ui,
+        title: &str,
+        subtitle: &str,
+        accent: Color32,
+        modern: bool,
+        acts: &mut Vec<Act>,
+        game_selected: bool,
+    ) {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                if modern {
+                    ui.horizontal(|ui| {
+                        let (bar, _) = ui.allocate_exact_size(Vec2::new(4.0, 40.0), Sense::hover());
+                        ui.painter().rect_filled(bar, CornerRadius::same(2), accent);
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(title).size(27.0).strong());
+                    });
+                } else {
+                    ui.label(RichText::new(title).size(26.0).strong());
+                }
+                ui.label(muted(subtitle));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                Self::settings_tabs(ui, acts, game_selected)
+            });
+        });
+        ui.add_space(14.0);
+    }
+
     fn page_settings(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let neo_before = self.cfg.neo_enabled;
+        let style_before = self.cfg.modern_ui;
         let versions_path_before = self.cfg.versions_path.clone();
         let repo_before = self.active_repo();
         egui::CentralPanel::default()
             .frame(page_frame(18, self.cfg.modern_ui))
             .show(ctx, |ui| {
-            page_heading(
+            Self::settings_heading(
                 ui,
                 "Settings",
                 "Configure where builds live, how updates work, and how the launcher starts LARP.",
                 self.accent(),
                 self.cfg.modern_ui,
+                acts,
+                false,
             );
             card_frame(self.cfg.modern_ui).show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -4282,6 +5443,20 @@ impl App {
                         ui.label(RichText::new(format!("{} build", platform_label())).color(OK));
                         ui.label(muted(format!("GPU: {}", self.gpu.name)));
                         ui.label(muted("Only releases matching this platform and GPU are shown."));
+                    });
+                    ui.end_row();
+
+                    ui.label("Interface style");
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.cfg.modern_ui, false, "Classic");
+                            ui.selectable_value(&mut self.cfg.modern_ui, true, "Modern");
+                        });
+                        ui.label(muted(if self.cfg.modern_ui {
+                            "Modern uses a spacious dashboard layout with soft panels and an abstract LARP accent."
+                        } else {
+                            "Classic keeps the current compact launcher layout."
+                        }));
                     });
                     ui.end_row();
 
@@ -4614,6 +5789,9 @@ impl App {
         if neo_before != self.cfg.neo_enabled {
             setup_style(&self.ctx, self.cfg.neo_enabled, self.cfg.modern_ui);
         }
+        if style_before != self.cfg.modern_ui {
+            setup_style(&self.ctx, self.cfg.neo_enabled, self.cfg.modern_ui);
+        }
         if neo_before != self.cfg.neo_enabled {
             self.releases.clear();
             self.install_pick.clear();
@@ -4628,6 +5806,76 @@ impl App {
         if repo_before != self.active_repo() {
             self.repository_warning = "The release repository changed. Refresh the Versions page and verify the new source before installing.".into();
         }
+    }
+
+    fn modern_play_banner(&self, ui: &mut egui::Ui, ready: bool) {
+        let height = 214.0;
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(18), MODERN_PANEL);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(18),
+            Stroke::new(1.0_f32, MODERN_BORDER),
+            egui::StrokeKind::Inside,
+        );
+
+        // Abstract geometry keeps the modern layout expressive without using
+        // game artwork, character art, or third-party/corporate branding.
+        painter.circle_filled(
+            egui::pos2(rect.right() - 92.0, rect.top() + 40.0),
+            118.0,
+            MINT.gamma_multiply(0.13),
+        );
+        painter.circle_stroke(
+            egui::pos2(rect.right() - 92.0, rect.top() + 40.0),
+            82.0,
+            Stroke::new(2.0_f32, MINT.gamma_multiply(0.45)),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(rect.right() - 250.0, rect.bottom() - 20.0),
+                egui::pos2(rect.right() - 26.0, rect.top() + 28.0),
+            ],
+            Stroke::new(1.0_f32, BLUE.gamma_multiply(0.55)),
+        );
+        painter.text(
+            rect.min + Vec2::new(26.0, 27.0),
+            Align2::LEFT_TOP,
+            "LARP LAUNCHER",
+            FontId::proportional(14.0),
+            MINT,
+        );
+        painter.text(
+            rect.min + Vec2::new(26.0, 62.0),
+            Align2::LEFT_TOP,
+            if ready {
+                "READY TO PLAY"
+            } else {
+                "BUILD YOUR LIBRARY"
+            },
+            FontId::proportional(30.0),
+            TEXT,
+        );
+        painter.text(
+            rect.min + Vec2::new(28.0, 112.0),
+            Align2::LEFT_TOP,
+            if ready {
+                "Your selected LARP build is ready for launch."
+            } else {
+                "Install a build from Versions to get started."
+            },
+            FontId::proportional(14.0),
+            MUTED,
+        );
+        painter.text(
+            rect.min + Vec2::new(28.0, 171.0),
+            Align2::LEFT_TOP,
+            "Private library  ·  Verified releases  ·  One-click launch",
+            FontId::proportional(12.5),
+            MUTED,
+        );
     }
 
     fn page_runtimes_v2(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
@@ -5462,7 +6710,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(page_frame(18, self.cfg.modern_ui))
             .show(ctx, |ui| {
-            page_heading(
+            Self::settings_heading(
                 ui,
                 "Game settings",
                 if is_linux {
@@ -5472,6 +6720,8 @@ impl App {
                 },
                 self.accent(),
                 self.cfg.modern_ui,
+                acts,
+                true,
             );
 
             egui::ScrollArea::vertical()
@@ -5480,10 +6730,13 @@ impl App {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     egui::Frame::NONE
-                .fill(PANEL)
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(14)
-                .corner_radius(8)
+                .fill(if self.cfg.modern_ui { MODERN_PANEL } else { PANEL })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if self.cfg.modern_ui { MODERN_BORDER } else { BORDER },
+                ))
+                .inner_margin(if self.cfg.modern_ui { 16 } else { 14 })
+                .corner_radius(if self.cfg.modern_ui { 12 } else { 8 })
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("File:").strong());
@@ -5536,10 +6789,13 @@ impl App {
 
                     ui.add_space(10.0);
                     egui::Frame::NONE
-                .fill(PANEL)
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(14)
-                .corner_radius(8)
+                .fill(if self.cfg.modern_ui { MODERN_PANEL } else { PANEL })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if self.cfg.modern_ui { MODERN_BORDER } else { BORDER },
+                ))
+                .inner_margin(if self.cfg.modern_ui { 16 } else { 14 })
+                .corner_radius(if self.cfg.modern_ui { 12 } else { 8 })
                 .show(ui, |ui| {
                     ui.label(RichText::new("Common F10 settings").size(17.0).strong());
                     ui.label(muted("Use the controls below for the most common display, upscaling, HDR, frame-generation, and memory options. Changes are also reflected in the file editor."));
@@ -5810,6 +7066,168 @@ impl App {
         });
     }
 
+    fn fluxer_logo(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        if let Some(texture) = &self.fluxer_logo_texture {
+            return Some(texture.clone());
+        }
+        let reader = ImageReader::new(Cursor::new(FLUXER_LOGO_PNG))
+            .with_guessed_format()
+            .ok()?;
+        let decoded = reader.decode().ok()?.to_rgba8();
+        let (width, height) = (decoded.width(), decoded.height());
+        if width == 0 || height == 0 || width > 1024 || height > 1024 {
+            return None;
+        }
+        let color_image =
+            ColorImage::from_rgba_unmultiplied([width as usize, height as usize], decoded.as_raw());
+        let texture = ctx.load_texture(
+            "fluxer-logo",
+            color_image,
+            egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+        );
+        self.fluxer_logo_texture = Some(texture.clone());
+        Some(texture)
+    }
+
+    fn github_logo(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        if let Some(texture) = &self.github_logo_texture {
+            return Some(texture.clone());
+        }
+        let reader = ImageReader::new(Cursor::new(GITHUB_LOGO_PNG))
+            .with_guessed_format()
+            .ok()?;
+        let decoded = reader.decode().ok()?.to_rgba8();
+        let (width, height) = (decoded.width(), decoded.height());
+        if width == 0 || height == 0 || width > 1024 || height > 1024 {
+            return None;
+        }
+        let color_image =
+            ColorImage::from_rgba_unmultiplied([width as usize, height as usize], decoded.as_raw());
+        let texture = ctx.load_texture(
+            "github-logo",
+            color_image,
+            egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+        );
+        self.github_logo_texture = Some(texture.clone());
+        Some(texture)
+    }
+
+    fn info_link_card(
+        ui: &mut egui::Ui,
+        acts: &mut Vec<Act>,
+        title: &str,
+        description: &str,
+        url: &str,
+        logo: Option<&egui::TextureHandle>,
+        fallback: &str,
+        fallback_color: Color32,
+        modern: bool,
+    ) {
+        card_frame(modern).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(texture) = logo {
+                    ui.add(
+                        egui::Image::from_texture(texture)
+                            .fit_to_exact_size(Vec2::splat(52.0))
+                            .corner_radius(10),
+                    );
+                } else {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(10), fallback_color);
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        fallback,
+                        FontId::proportional(20.0),
+                        Color32::WHITE,
+                    );
+                }
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(title).size(17.0).strong());
+                    ui.add_space(2.0);
+                    ui.label(muted(description));
+                    ui.label(muted(url));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if button(ui, "Open").clicked() {
+                        acts.push(Act::OpenUrl(url.to_owned()));
+                    }
+                });
+            });
+        });
+        ui.add_space(10.0);
+    }
+
+    fn page_info(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let modern = self.cfg.modern_ui;
+        let fluxer_logo = self.fluxer_logo(ctx);
+        let github_logo = self.github_logo(ctx);
+        egui::CentralPanel::default()
+            .frame(page_frame(24, modern))
+            .show(ctx, |ui| {
+                page_heading(
+                    ui,
+                    "Info",
+                    "Official community, launcher, and achievement project links.",
+                    self.accent(),
+                    modern,
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("info_page_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.heading("Community and project links");
+                        ui.add_space(6.0);
+                        Self::info_link_card(
+                            ui,
+                            acts,
+                            "Official LARP Fluxer",
+                            "Community chat, support, and announcements.",
+                            "https://fluxer.gg/AIsq2bg7",
+                            fluxer_logo.as_ref(),
+                            "F",
+                            BLUE,
+                            modern,
+                        );
+                        Self::info_link_card(
+                            ui,
+                            acts,
+                            "LARP GitHub",
+                            "Official LARP source code and project repository.",
+                            "https://github.com/larpcity/larp",
+                            github_logo.as_ref(),
+                            "GH",
+                            BLUE,
+                            modern,
+                        );
+                        Self::info_link_card(
+                            ui,
+                            acts,
+                            "Base for achievements",
+                            "The achievements project used as the launcher integration base.",
+                            "https://github.com/AliAkczaa/achievements",
+                            github_logo.as_ref(),
+                            "A",
+                            GREEN,
+                            modern,
+                        );
+                        Self::info_link_card(
+                            ui,
+                            acts,
+                            "Launcher GitHub",
+                            "Launcher source code, releases, and issue tracking.",
+                            "https://github.com/C650Server/larpcity-launcher",
+                            github_logo.as_ref(),
+                            "GH",
+                            BLUE,
+                            modern,
+                        );
+                    });
+            });
+    }
+
     fn page_logs(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         egui::CentralPanel::default()
             .frame(page_frame(24, self.cfg.modern_ui))
@@ -5836,10 +7254,21 @@ impl App {
                 });
                 let h = (ui.available_height() - 24.0).max(60.0);
                 egui::Frame::NONE
-                    .fill(PANEL)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .inner_margin(12)
-                    .corner_radius(8)
+                    .fill(if self.cfg.modern_ui {
+                        MODERN_PANEL
+                    } else {
+                        PANEL
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if self.cfg.modern_ui {
+                            MODERN_BORDER
+                        } else {
+                            BORDER
+                        },
+                    ))
+                    .inner_margin(if self.cfg.modern_ui { 14 } else { 12 })
+                    .corner_radius(if self.cfg.modern_ui { 12 } else { 8 })
                     .show(ui, |ui| {
                         ui.set_min_size(Vec2::new(ui.available_width(), h));
                         egui::ScrollArea::both()
@@ -6099,6 +7528,7 @@ impl eframe::App for App {
         while let Ok(m) = self.rx.try_recv() {
             self.handle(m);
         }
+        self.poll_achievements();
         if self.umu_checked.elapsed() > Duration::from_secs(2) {
             self.umu_checked = Instant::now();
             self.umu_found = cfg!(windows) || command_exists("umu-run", &build_env(&self.cfg).0);
@@ -6130,17 +7560,22 @@ impl eframe::App for App {
             Page::Saves => self.page_saves(ctx, &mut acts),
             Page::Runtimes => self.page_runtimes_v2(ctx, &mut acts),
             Page::Mods => self.page_mods(ctx, &mut acts),
+            Page::Achievements => self.page_achievements(ctx, &mut acts),
             Page::Settings => self.page_settings(ctx, &mut acts),
             Page::GameSettings => self.page_game_settings(ctx, &mut acts),
             Page::Logs => self.page_logs(ctx, &mut acts),
+            Page::Info => self.page_info(ctx, &mut acts),
         }
         self.dialogs(ctx);
+        self.achievement_toast_ui(ctx);
         for a in acts {
             self.apply(a);
         }
         self.save();
         if self.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.running_play() {
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
 }

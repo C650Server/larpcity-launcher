@@ -248,6 +248,17 @@ pub fn cache_dir() -> PathBuf {
         xdg("XDG_CACHE_HOME", &[".cache"]).join("larp-launcher")
     }
 }
+
+/// Shared progress/configuration directory for the optional achievements DLL.
+/// It intentionally does not live inside a version folder, so regular LARP
+/// versions all use one achievement pool.
+pub fn achievements_dir() -> PathBuf {
+    data_home().join("larp-launcher").join("achievements")
+}
+
+pub fn achievements_progress_path() -> PathBuf {
+    achievements_dir().join("progress.txt")
+}
 pub fn releases_cache() -> PathBuf {
     cache_dir().join("releases.json")
 }
@@ -346,9 +357,12 @@ pub struct Config {
     pub neo_repo: String,
     pub log_level: String,
     pub log_to_file: bool,
-    /// Kept for config-file compatibility. The launcher now always uses the
-    /// modern UI and no longer exposes a style selector.
+    /// Selects the optional modern dashboard UI. `false` is the classic layout.
     pub modern_ui: bool,
+    /// Used once to migrate configurations created before the style selector
+    /// existed. Those versions normalized this field to `true`, so their first
+    /// launch with the selector starts in the current classic layout.
+    pub ui_style_migrated: bool,
     /// First-run setup has been acknowledged by the user.
     pub setup_completed: bool,
     /// Third-party DLL integrations are always opt-in and disabled by default.
@@ -357,6 +371,10 @@ pub struct Config {
     pub mods_enabled: bool,
     /// Version whose mods folder is managed by the Mods page.
     pub mods_version: String,
+    /// Enables the bundled achievements DLL and shared progress pool for regular
+    /// LARP builds. The integration works with native Windows and Linux/Proton
+    /// regular builds; Neo remains unsupported.
+    pub achievements_enabled: bool,
 }
 
 impl Default for Config {
@@ -388,11 +406,13 @@ impl Default for Config {
             neo_repo: DEFAULT_NEO_REPO.into(),
             log_level: "info".into(),
             log_to_file: true,
-            modern_ui: true,
+            modern_ui: false,
+            ui_style_migrated: false,
             setup_completed: false,
             third_party_integrations: false,
             mods_enabled: false,
             mods_version: String::new(),
+            achievements_enabled: true,
         }
     }
 }
@@ -434,11 +454,13 @@ pub fn load_config() -> Config {
     if !matches!(cfg.log_level.as_str(), "quiet" | "info" | "debug") {
         cfg.log_level = "info".into();
     }
-    // The classic layout is no longer supported as a user-selectable mode.
-    // Keep the field so older config files still deserialize cleanly, but
-    // normalize it so imported or legacy configs cannot bring the old layout
-    // back.
-    cfg.modern_ui = true;
+    // Older builds forced this field to `true` and did not expose a selector.
+    // Migrate those configs to the current classic layout once; later changes
+    // made by the user are preserved normally.
+    if !cfg.ui_style_migrated {
+        cfg.modern_ui = false;
+        cfg.ui_style_migrated = true;
+    }
     if cfg!(windows) {
         cfg.proton_path.clear();
     } else {
@@ -1437,6 +1459,8 @@ pub struct VersionMeta {
     /// Portable timestamps and size used by the installed-version manager.
     pub installed_at: u64,
     pub last_used: u64,
+    /// Total time spent running this installed version, in seconds.
+    pub play_seconds: u64,
     pub size: u64,
     /// Absolute path of a user-managed installation registered with the
     /// launcher. Imported installations are never copied or removed by the
@@ -1455,6 +1479,20 @@ pub fn mark_version_used(installed: &Installed) -> io::Result<()> {
     let mut meta = installed.meta.clone();
     meta.last_used = now_secs();
     write_json(&installed.dir.join("version.json"), &meta)
+}
+
+/// Adds a completed game session to an installed version's persistent
+/// playtime. Read the marker first so a last-used update written immediately
+/// before launch is not overwritten by an older in-memory copy.
+pub fn record_playtime(installed: &Installed, seconds: u64) -> io::Result<u64> {
+    let marker = installed.dir.join("version.json");
+    let mut meta: VersionMeta = fs::read_to_string(&marker)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| installed.meta.clone());
+    meta.play_seconds = meta.play_seconds.saturating_add(seconds);
+    write_json(&marker, &meta)?;
+    Ok(meta.play_seconds)
 }
 
 #[derive(Clone, Debug)]
@@ -2746,6 +2784,7 @@ pub fn install_in(
             package: pkg.name.clone(),
             installed_at: now_secs(),
             last_used: 0,
+            play_seconds: 0,
             size: dir_size(&root),
             external_path: String::new(),
         };

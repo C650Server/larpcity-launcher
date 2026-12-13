@@ -1,6 +1,6 @@
 # LARP Launcher
 
-Current release: **4.3.0**
+Current release: **5.0.0**
 
 LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windows.
 
@@ -34,6 +34,10 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - Cross-platform save manager with ZIP import/export, date/time-named snapshots, and numeric
   save-name preservation.
 - Save snapshots can be restored or sent to another installed version; the destination is backed up first.
+- Dedicated **Achievements** tab with a bundled `achievements.dll`, enabled by default for regular
+  LARP on Windows and Linux/Proton. It installs into each regular build's `mods` folder, keeps one
+  shared cross-version progress pool, and stays hidden from the normal Mods list. LARP Neo remains
+  unsupported; a user-supplied DLL can be selected as an override.
 - Dedicated Game settings editor for Windows `options.ini` and Linux `~/.config/larp/linux.env`.
 - Common Game settings dropdowns for output resolution (including 2560×1080, 3440×1440, 3840×1600,
   and 5120×1440 ultrawide modes), frame rate, upscaling, frame generation,
@@ -45,7 +49,9 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
   `Larp/build.txt`, reads local Git tags when available, offers matching release metadata or a
   custom label, and removes only its registration if the user later removes the entry.
 - Blue UI theme with persistent settings, JSON import/export, and configurable log level.
-- Modern UI is the fixed launcher layout, with consistent spacing, cards, and status indicators.
+- **Settings → Interface style** lets users switch between **Classic** (the compact current layout)
+  and **Modern** (a spacious dashboard layout with abstract vector decoration, rounded panels, and
+  no game or corporate artwork). Classic is the default for migrated configurations.
 - Optional Windows-only LarpCity Neo mode for the experimental C++ builds, with a separate
   `LarpNeo` version store and launch commands.
 - In-launcher update checks and one-click updates for the launcher itself.
@@ -53,10 +59,12 @@ LARP Launcher installs, manages, and launches LarpCity builds on Linux and Windo
 - Primary release checks use the original GitHub repositories and automatically fall back to
   `git.larpcity.xyz` when the primary server is unavailable.
 
-The launcher does not bundle third-party DLLs. Open **Runtimes** and enable the safety switch before
-selecting a runtime. DittoSR can be downloaded and installed into the selected LARP build on both
-Windows and Linux Proton. On Linux, Streamline, OptiScaler, and MFG Unlocker remain grayed out
-because they are Windows-only integrations. Every downloadable GitHub package must provide GitHub's
+The launcher bundles the regular-LARP achievements integration supplied by the
+[achievements project](https://github.com/AliAkczaa/achievements); it is managed only from the
+**Achievements** tab and is not exposed as a user mod. Open **Runtimes** and enable the safety
+switch before selecting other runtimes. DittoSR can be downloaded and installed into the selected
+LARP build on both Windows and Linux Proton. On Linux, Streamline, OptiScaler, and MFG Unlocker
+remain grayed out because they are Windows-only integrations. Every downloadable GitHub package must provide GitHub's
 SHA-256 asset digest or a matching `.sha256` sidecar; the launcher verifies the package before
 extraction. Existing files are moved to
 `<Larp build>/.larp-launcher-backup/` before replacement. The launcher writes only its managed
@@ -78,6 +86,36 @@ are third-party modifications: do not use them with online or anti-cheat games, 
 integration at a time. The Windows installer targets regular Windows LARP builds only; Neo is not
 modified by it. Linux keeps DXVK/VKD3D-Proton and the FSR/FSR4/MVFG paths managed by Proton and
 the game instead of installing these optional Windows DLL integrations.
+
+## Achievements
+
+Open **Achievements** and press **Install/update achievements.dll**. The launcher uses its bundled
+integration and copies it to every installed regular build as
+`<Larp>/mods/achievements.dll`. The checkbox controls whether that managed file is active; disabling
+it renames the file to `achievements.dll.disabled`, so normal user mods can still be managed
+independently. The launcher sets `ACH_DIR` to one shared data folder, allowing every regular LARP
+version to read and update the same progress and unlock history. The managed file is deliberately
+hidden from **Mods** to prevent accidental removal or conflicting per-mod toggles.
+
+The launcher bundles the supplied achievement artwork and maps it explicitly to the community
+achievement IDs, so the images are available immediately after installation. When a local
+content pack supplies replacement artwork, the launcher reads the same paths as the mod:
+`<Larp>/mods/achievements/icons/<id>.png` or
+`<ACH_DIR>/pack/icons/<id>.png` (the legacy Linux
+`~/.local/share/larp/data/achievements/icons` folder is also checked; JPEG, WebP, and BMP are accepted). Those images appear in
+the achievement list and unlock notification and override the bundled copies. The launcher also
+shows the derived “Vice Got a Price!” completion row using its aggregate artwork. The supplied
+pack contains all 54 title-achievement images. The Achievements page puts hidden achievements in a
+separate section at the bottom, uses a grey lock until each hidden achievement is unlocked, and
+shows locked visible-achievement artwork in grayscale until it is earned.
+
+## Info
+
+The **Info** tab links to the [official LARP Fluxer community](https://fluxer.gg/AIsq2bg7), the
+[LARP GitHub repository](https://github.com/larpcity/larp), and the
+[achievements project](https://github.com/AliAkczaa/achievements). It also links to the
+[launcher GitHub repository](https://github.com/C650Server/larpcity-launcher), where users can
+find launcher releases, source code, and issue tracking.
 
 ## Launcher updates
 

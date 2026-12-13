@@ -1,5 +1,21 @@
 # Changelog
 
+## 5.0.0 - 2026-12-13
+
+### Added
+
+- Added the Modern interface palette with mint/teal accents, rounded panels, and a dedicated
+  bottom-left Build channel control.
+- Added bundled achievement integration artwork, cross-version achievement tracking, and the
+  launcher-managed achievements installation flow.
+- Added project and community links in the Info tab with bundled Fluxer and GitHub logos.
+
+### Changed
+
+- Modern mode now applies its palette consistently to navigation, primary actions, cards, runtime
+  rows, badges, and status controls, while Classic keeps the existing green appearance.
+- Updated the bundled Linux and Windows release builds for the 5.0.0 launcher package.
+
 ## 4.3.0 - 2026-12-12
 
 ### Changed

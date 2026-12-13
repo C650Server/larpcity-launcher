@@ -1,0 +1,68 @@
+//! Achievement artwork bundled with the launcher.
+//!
+//! The numbered files are mapped to the community achievement IDs used by
+//! `achievements.dll`. Keeping the mapping explicit prevents a renamed image
+//! from silently appearing on the wrong achievement.
+
+pub const BUNDLED_ICON_COUNT: usize = 54;
+
+pub fn bytes(id: u32) -> Option<&'static [u8]> {
+    match id {
+        1 => Some(&include_bytes!("../assets/achievements/icons/1.jpg")[..]),
+        2 => Some(&include_bytes!("../assets/achievements/icons/2.jpg")[..]),
+        3 => Some(&include_bytes!("../assets/achievements/icons/3.jpg")[..]),
+        4 => Some(&include_bytes!("../assets/achievements/icons/4.jpg")[..]),
+        5 => Some(&include_bytes!("../assets/achievements/icons/5.jpg")[..]),
+        6 => Some(&include_bytes!("../assets/achievements/icons/6.jpg")[..]),
+        7 => Some(&include_bytes!("../assets/achievements/icons/7.jpg")[..]),
+        8 => Some(&include_bytes!("../assets/achievements/icons/8.jpg")[..]),
+        9 => Some(&include_bytes!("../assets/achievements/icons/9.jpg")[..]),
+        10 => Some(&include_bytes!("../assets/achievements/icons/10.jpg")[..]),
+        11 => Some(&include_bytes!("../assets/achievements/icons/11.jpg")[..]),
+        12 => Some(&include_bytes!("../assets/achievements/icons/12.jpg")[..]),
+        13 => Some(&include_bytes!("../assets/achievements/icons/13.jpg")[..]),
+        14 => Some(&include_bytes!("../assets/achievements/icons/14.jpg")[..]),
+        15 => Some(&include_bytes!("../assets/achievements/icons/15.jpg")[..]),
+        16 => Some(&include_bytes!("../assets/achievements/icons/16.jpg")[..]),
+        17 => Some(&include_bytes!("../assets/achievements/icons/17.jpg")[..]),
+        18 => Some(&include_bytes!("../assets/achievements/icons/18.jpg")[..]),
+        19 => Some(&include_bytes!("../assets/achievements/icons/19.jpg")[..]),
+        20 => Some(&include_bytes!("../assets/achievements/icons/20.jpg")[..]),
+        21 => Some(&include_bytes!("../assets/achievements/icons/21.jpg")[..]),
+        22 => Some(&include_bytes!("../assets/achievements/icons/22.jpg")[..]),
+        23 => Some(&include_bytes!("../assets/achievements/icons/23.jpg")[..]),
+        24 => Some(&include_bytes!("../assets/achievements/icons/24.jpg")[..]),
+        25 => Some(&include_bytes!("../assets/achievements/icons/25.jpg")[..]),
+        26 => Some(&include_bytes!("../assets/achievements/icons/26.jpg")[..]),
+        27 => Some(&include_bytes!("../assets/achievements/icons/27.jpg")[..]),
+        28 => Some(&include_bytes!("../assets/achievements/icons/28.jpg")[..]),
+        29 => Some(&include_bytes!("../assets/achievements/icons/29.jpg")[..]),
+        30 => Some(&include_bytes!("../assets/achievements/icons/30.jpg")[..]),
+        31 => Some(&include_bytes!("../assets/achievements/icons/31.jpg")[..]),
+        32 => Some(&include_bytes!("../assets/achievements/icons/32.jpg")[..]),
+        33 => Some(&include_bytes!("../assets/achievements/icons/33.jpg")[..]),
+        34 => Some(&include_bytes!("../assets/achievements/icons/34.jpg")[..]),
+        35 => Some(&include_bytes!("../assets/achievements/icons/35.jpg")[..]),
+        36 => Some(&include_bytes!("../assets/achievements/icons/36.jpg")[..]),
+        37 => Some(&include_bytes!("../assets/achievements/icons/37.jpg")[..]),
+        38 => Some(&include_bytes!("../assets/achievements/icons/38.jpg")[..]),
+        39 => Some(&include_bytes!("../assets/achievements/icons/39.jpg")[..]),
+        40 => Some(&include_bytes!("../assets/achievements/icons/40.jpg")[..]),
+        41 => Some(&include_bytes!("../assets/achievements/icons/41.jpg")[..]),
+        42 => Some(&include_bytes!("../assets/achievements/icons/42.jpg")[..]),
+        43 => Some(&include_bytes!("../assets/achievements/icons/43.jpg")[..]),
+        44 => Some(&include_bytes!("../assets/achievements/icons/44.jpg")[..]),
+        45 => Some(&include_bytes!("../assets/achievements/icons/45.jpg")[..]),
+        46 => Some(&include_bytes!("../assets/achievements/icons/46.jpg")[..]),
+        47 => Some(&include_bytes!("../assets/achievements/icons/47.jpg")[..]),
+        48 => Some(&include_bytes!("../assets/achievements/icons/48.jpg")[..]),
+        49 => Some(&include_bytes!("../assets/achievements/icons/49.jpg")[..]),
+        50 => Some(&include_bytes!("../assets/achievements/icons/50.jpg")[..]),
+        51 => Some(&include_bytes!("../assets/achievements/icons/51.jpg")[..]),
+        52 => Some(&include_bytes!("../assets/achievements/icons/52.jpg")[..]),
+        53 => Some(&include_bytes!("../assets/achievements/icons/53.jpg")[..]),
+        54 => Some(&include_bytes!("../assets/achievements/icons/54.jpg")[..]),
+        55 => Some(&include_bytes!("../assets/achievements/icons/aggregate.jpg")[..]),
+        _ => None,
+    }
+}
