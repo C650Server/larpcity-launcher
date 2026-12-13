@@ -1,5 +1,14 @@
 # Changelog
 
+## 5.0.2 - 2026-12-13
+
+### Fixed
+
+- Made the bottom-left Build Channel control content-sized instead of stretching across the
+  remaining sidebar height.
+- Kept the Build Channel control anchored to the bottom of the sidebar in both Modern and Classic
+  interfaces.
+
 ## 5.0.1 - 2026-12-13
 
 ### Fixed

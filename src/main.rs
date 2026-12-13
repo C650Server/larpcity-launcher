@@ -3736,65 +3736,68 @@ impl App {
                         acts.push(Act::Goto(page));
                     }
                 }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    egui::Frame::NONE
-                        .fill(if self.cfg.modern_ui {
-                            MODERN_PANEL.gamma_multiply(0.78)
-                        } else {
-                            Color32::TRANSPARENT
-                        })
-                        .stroke(if self.cfg.modern_ui {
-                            Stroke::new(1.0_f32, MODERN_BORDER)
-                        } else {
-                            Stroke::NONE
-                        })
-                        .inner_margin(if self.cfg.modern_ui {
-                            Margin::symmetric(10, 8)
-                        } else {
-                            Margin::symmetric(8, 6)
-                        })
-                        .corner_radius(if self.cfg.modern_ui { 12 } else { 0 })
-                        .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                            ui.label(if self.cfg.modern_ui {
-                                RichText::new("BUILD CHANNEL").color(MINT).strong()
-                            } else {
-                                muted("BUILD CHANNEL").strong()
-                            });
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-                            let before = self.cfg.neo_enabled;
-                            ui.add_enabled_ui(cfg!(windows), |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.selectable_value(&mut self.cfg.neo_enabled, false, "Normal");
-                                    ui.selectable_value(&mut self.cfg.neo_enabled, true, "Neo");
-                                });
-                            });
-                            if before != self.cfg.neo_enabled {
-                                acts.push(Act::SetNeo(self.cfg.neo_enabled));
-                            }
-                            ui.add_space(4.0);
-                            ui.label(muted(format!("{} · GPU: {}", platform_label(), self.gpu.vendor)));
-                        });
-                    });
-                    if !self.umu_found {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.set_max_width(180.0);
-                                ui.label(
-                                    RichText::new(
-                                        "umu-run is missing. Install umu-launcher to play.",
-                                    )
+                if !self.umu_found {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_max_width(180.0);
+                            ui.label(
+                                RichText::new("umu-run is missing. Install umu-launcher to play.")
                                     .color(WARN)
                                     .size(12.5),
-                                );
+                            );
+                        });
+                    });
+                }
+
+                // Keep the footer at the bottom without giving its card the full
+                // remaining sidebar height. The frame itself is content-sized;
+                // only the spacer expands to fill the unused area.
+                let footer_height = if self.cfg.modern_ui { 96.0 } else { 92.0 };
+                let remaining = (ui.available_height() - footer_height).max(0.0);
+                if remaining > 0.0 {
+                    ui.add_space(remaining);
+                }
+                egui::Frame::NONE
+                    .fill(if self.cfg.modern_ui {
+                        MODERN_PANEL.gamma_multiply(0.78)
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(if self.cfg.modern_ui {
+                        Stroke::new(1.0_f32, MODERN_BORDER)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .inner_margin(if self.cfg.modern_ui {
+                        Margin::symmetric(10, 8)
+                    } else {
+                        Margin::symmetric(8, 6)
+                    })
+                    .corner_radius(if self.cfg.modern_ui { 12 } else { 0 })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(if self.cfg.modern_ui {
+                            RichText::new("BUILD CHANNEL").color(MINT).strong()
+                        } else {
+                            muted("BUILD CHANNEL").strong()
+                        });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        let before = self.cfg.neo_enabled;
+                        ui.add_enabled_ui(cfg!(windows), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut self.cfg.neo_enabled, false, "Normal");
+                                ui.selectable_value(&mut self.cfg.neo_enabled, true, "Neo");
                             });
                         });
-                    }
-                });
+                        if before != self.cfg.neo_enabled {
+                            acts.push(Act::SetNeo(self.cfg.neo_enabled));
+                        }
+                        ui.add_space(4.0);
+                        ui.label(muted(format!("{} · GPU: {}", platform_label(), self.gpu.vendor)));
+                    });
             });
     }
 
